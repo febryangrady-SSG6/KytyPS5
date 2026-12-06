@@ -20,7 +20,7 @@ bool ShaderReadVertexMetadata(const ShaderMappedData& data, uint32_t max_user_sg
 		                         "direct-resource count exceeds the known resource domain");
 	}
 
-	std::array<uint16_t, DirectResourceCount> direct_offsets {};
+	std::array<uint16_t, DirectResourceCount> direct_offsets;
 	const auto                                direct_size =
 	    static_cast<uint64_t>(user_data.direct_resource_count) * sizeof(uint16_t);
 	if (direct_size != 0) {
@@ -30,34 +30,39 @@ bool ShaderReadVertexMetadata(const ShaderMappedData& data, uint32_t max_user_sg
 		std::memcpy(direct_offsets.data(), user_data.direct_resource_offset, direct_size);
 	}
 
-	ShaderVertexMetadata next;
+	int32_t vertex_buffer_reg = -1;
+	int32_t vertex_attrib_reg = -1;
 	for (uint32_t type = 0; type < user_data.direct_resource_count; type++) {
 		const auto reg = direct_offsets[type];
 		if (reg == ILLEGAL_DIRECT_OFFSET) {
 			continue;
 		}
 		switch (static_cast<DirectResourceType>(type)) {
-			case DirectResourceType::PtrVertexBufferTable: next.vertex_buffer_reg = reg; break;
-			case DirectResourceType::PtrVertexAttribDescTable: next.vertex_attrib_reg = reg; break;
+			case DirectResourceType::PtrVertexBufferTable: vertex_buffer_reg = reg; break;
+			case DirectResourceType::PtrVertexAttribDescTable: vertex_attrib_reg = reg; break;
 			default: break;
 		}
 	}
 
-	if (next.vertex_attrib_reg >= 0 && next.vertex_buffer_reg < 0) {
+	if (vertex_attrib_reg >= 0 && vertex_buffer_reg < 0) {
 		return ShaderError::Fail(error, "vertex attribute table requires a vertex buffer table");
 	}
-	if (next.vertex_buffer_reg < 0) {
-		metadata = next;
+	if (vertex_buffer_reg < 0) {
+		metadata.vertex_buffer_reg     = -1;
+		metadata.vertex_attrib_reg     = -1;
+		metadata.input_semantics_count = 0;
 		return true;
 	}
-	if (static_cast<uint32_t>(next.vertex_buffer_reg) + 1u >= max_user_sgprs) {
+	if (static_cast<uint32_t>(vertex_buffer_reg) + 1u >= max_user_sgprs) {
 		return ShaderError::Fail(error, "vertex table pointer exceeds the user-SGPR domain");
 	}
-	if (next.vertex_attrib_reg < 0) {
-		metadata = next;
+	if (vertex_attrib_reg < 0) {
+		metadata.vertex_buffer_reg     = vertex_buffer_reg;
+		metadata.vertex_attrib_reg     = -1;
+		metadata.input_semantics_count = 0;
 		return true;
 	}
-	if (static_cast<uint32_t>(next.vertex_attrib_reg) + 1u >= max_user_sgprs) {
+	if (static_cast<uint32_t>(vertex_attrib_reg) + 1u >= max_user_sgprs) {
 		return ShaderError::Fail(error, "vertex table pointer exceeds the user-SGPR domain");
 	}
 	if (data.num_input_semantics == 0 ||
@@ -70,9 +75,10 @@ bool ShaderReadVertexMetadata(const ShaderMappedData& data, uint32_t max_user_sg
 	if (data.input_semantics == nullptr) {
 		return ShaderError::Fail(error, "missing vertex input semantics");
 	}
-	std::memcpy(next.input_semantics.data(), data.input_semantics, semantic_size);
-	next.input_semantics_count = data.num_input_semantics;
-	metadata                   = next;
+	metadata.vertex_buffer_reg     = vertex_buffer_reg;
+	metadata.vertex_attrib_reg     = vertex_attrib_reg;
+	metadata.input_semantics_count = data.num_input_semantics;
+	std::memcpy(metadata.input_semantics.data(), data.input_semantics, semantic_size);
 	return true;
 }
 

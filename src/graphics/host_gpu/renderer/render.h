@@ -63,6 +63,7 @@ namespace DrawPrep {
 struct PreparedDraw;
 struct BindingPlan;
 struct StagePlan;
+struct RegisterSnapshot;
 class Engine;
 namespace Segment {
 struct EncodedDraw;
@@ -1600,6 +1601,8 @@ private:
 	// on demand; a replaced one is released once the tick that used it has completed.
 	std::unique_ptr<Buffer>               m_compute_lds;
 	std::vector<ImageId>                  m_bound_images;
+	bool                                  m_bound_fast_run   = false;
+	uint64_t                              m_bound_fast_epoch = 0;
 	// The descriptor writes the last CommitBindings built (drawEncode.h).
 	DrawEncode::DescriptorScratch m_descriptor_scratch;
 	DrawEncode::BuiltDescriptors  m_built_descriptors;
@@ -1795,6 +1798,7 @@ private:
 	// draw's part in it (GPU thread; draws hold the render mutex).
 	struct DrawRunImage {
 		ImageId                 id {};
+		Image*                  ptr   = nullptr;
 		vk::Image               image = nullptr;
 		vk::PipelineStageFlags2 stage;
 		vk::AccessFlags2        access;
@@ -1814,6 +1818,7 @@ private:
 		uint64_t          swap_key         = 0; // KYTY_DRAW_RUN_PIPESWAP
 		uint64_t          texfree_key      = 0; // KYTY_DRAW_RUN_TEXDELTA
 		uint64_t          activity         = 0;
+		uint64_t          images_epoch     = 0;
 		vk::CommandBuffer command          = nullptr;
 		uint64_t          tick             = 0;
 		uint64_t          rendering_serial = 0;
@@ -2002,7 +2007,7 @@ private:
 	// A continuation's kept textures and attachments are marked bound for the draw as their
 	// resolution marks them (BindImage, BindRenderTarget), before the draw's buffer work.
 	// attachments_only (KYTY_DRAW_RUN_TEXDELTA): the textures are resolved by the draw itself.
-	void                       DrawRunMarkBindings(bool attachments_only = false);
+	void                       DrawRunMarkBindings(bool attachments_only = false, bool fast_kernel = false);
 	// Whether the committed draw continues the recorded run (the certificate without the images),
 	// PrepareDrawRenderState after the program refresh.
 	[[nodiscard]] bool DrawRunCandidate(const CommandBuffer& buffer, const DrawRenderState& state,

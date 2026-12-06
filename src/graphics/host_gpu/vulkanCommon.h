@@ -72,7 +72,7 @@ template <typename Handle, typename... Args>
 void SetVulkanObjectNameF(vk::Device device, Handle handle, fmt::format_string<Args...> format,
                           Args&&... args) {
 	if constexpr (Handle::objectType == vk::ObjectType::eBuffer || Handle::objectType == vk::ObjectType::eImage) {
-		if (AddressBindingReportActive() && handle != nullptr) {
+		if (AddressBindingReportActive() && handle != nullptr) [[unlikely]] {
 			const auto key = static_cast<uint64_t>(
 			    reinterpret_cast<uintptr_t>(static_cast<typename Handle::CType>(handle)));
 			if (AddressBindingReportWantsName(key)) {
@@ -82,7 +82,7 @@ void SetVulkanObjectNameF(vk::Device device, Handle handle, fmt::format_string<A
 	}
 	// Names are set for the debug dump and under --rd (RenderDoc shows them: images by guest address).
 	if ((!Config::GraphicsDebugDumpEnabled() && !Config::RenderDocEnabled()) || device == nullptr || handle == nullptr ||
-	    VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDebugUtilsObjectNameEXT == nullptr) {
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDebugUtilsObjectNameEXT == nullptr) [[likely]] {
 		return;
 	}
 

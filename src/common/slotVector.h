@@ -106,6 +106,7 @@ public:
 		auto& slot          = m_values[index];
 		dense_record(index) = {LiveState(slot.generation), &*slot.value};
 		++m_size;
+		++m_mutation_epoch;
 		return SlotId {index, slot.generation};
 	}
 
@@ -120,10 +121,12 @@ public:
 		dense_record(id.index) = {DeadState(slot.generation), nullptr};
 		m_free_list.push_back(id.index);
 		--m_size;
+		++m_mutation_epoch;
 	}
 
-	[[nodiscard]] size_t size() const noexcept { return m_size; }
-	[[nodiscard]] size_t capacity() const noexcept { return m_values.size(); }
+	[[nodiscard]] size_t   size() const noexcept { return m_size; }
+	[[nodiscard]] size_t   capacity() const noexcept { return m_values.size(); }
+	[[nodiscard]] uint64_t MutationEpoch() const noexcept { return m_mutation_epoch; }
 
 	template <typename F>
 	void ForEach(F&& fn) {
@@ -191,6 +194,7 @@ private:
 	uint32_t                                         m_dense_size = 0;
 	std::vector<uint32_t>                            m_free_list;
 	size_t                                           m_size = 0;
+	uint64_t                                         m_mutation_epoch = 0;
 };
 
 } // namespace Common

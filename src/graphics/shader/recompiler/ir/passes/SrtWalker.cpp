@@ -3583,86 +3583,97 @@ void SrtTraceSession::CloseFlat(const SrtWalker& walker, const Inst& inst, uint3
 }
 
 bool SrtTraceSession::RunOps(uint32_t end) {
-	const auto& trace  = *m_trace;
-	uint64_t*   values = m_values;
-	uint32_t*   stash  = m_stash;
+	const auto&            trace      = *m_trace;
+	const SrtTraceOp*      ops        = trace.ops.data();
+	const uint64_t*        immediates = trace.immediates.data();
+	uint64_t*              values     = m_values;
+	uint32_t*              stash      = m_stash;
+	const auto             base_sgpr  = static_cast<int64_t>(m_program.user_data_base);
+	auto                   load_arg   = [values, immediates](int32_t ref) noexcept -> uint64_t {
+		return ref >= 0 ? values[ref] : immediates[static_cast<size_t>(-1 - ref)];
+	};
 	for (uint32_t i = m_next_op; i < end; i++) {
-		const auto& op = trace.ops[i];
-		uint64_t    v[5];
-		for (uint32_t j = 0; j < op.count; j++) {
-			const auto ref = op.args[j];
-			v[j] = ref >= 0 ? values[ref] : trace.immediates[static_cast<size_t>(-1 - ref)];
-		}
-		auto&    walker = *m_walkers[op.walker];
-		uint64_t value  = 0;
-		bool     ok     = true;
+		const auto& op = ops[i];
+		uint64_t    value = 0;
+		bool        ok    = true;
 		switch (op.kind) {
-			case SrtTraceOp::Pure:
-				ok = walker.EvaluateInstWithOperands(*op.inst, value, [&](size_t arg, uint64_t& out) {
-					if (arg >= op.count) return false;
-					out = v[arg];
-					return true;
-				});
-				break;
+			case SrtTraceOp::FlatMember: value = stash[op.param]; break;
 			case SrtTraceOp::UserData: {
-				const auto& user = walker.m_runtime.user_data;
-				const auto  base = static_cast<int64_t>(m_program.user_data_base);
-				ok = op.imm >= base && static_cast<uint64_t>(op.imm - base) < user.size();
-				value = ok ? user[static_cast<size_t>(op.imm - base)] : 0u;
+				const auto& user = m_walkers[op.walker]->m_runtime.user_data;
+				ok               = op.imm >= base_sgpr && static_cast<uint64_t>(op.imm - base_sgpr) < user.size();
+				value            = ok ? user[static_cast<size_t>(op.imm - base_sgpr)] : 0u;
 				break;
 			}
-			case SrtTraceOp::ShaderBase: value = walker.m_runtime.shader_base; break;
-			case SrtTraceOp::Pass: value = v[0]; break;
-			case SrtTraceOp::Extract: value = static_cast<uint32_t>(v[0] >> (op.param * 32u)); break;
+			case SrtTraceOp::ShaderBase: value = m_walkers[op.walker]->m_runtime.shader_base; break;
+			case SrtTraceOp::Pass: value = load_arg(op.args[0]); break;
+			case SrtTraceOp::Extract:
+				value = static_cast<uint32_t>(load_arg(op.args[0]) >> (op.param * 32u));
+				break;
 			case SrtTraceOp::AddCarryExtract: {
-				const auto sum =
-				    static_cast<uint64_t>(static_cast<uint32_t>(v[0])) + static_cast<uint32_t>(v[1]);
+				const auto sum = static_cast<uint64_t>(static_cast<uint32_t>(load_arg(op.args[0]))) +
+				                 static_cast<uint32_t>(load_arg(op.args[1]));
 				value = static_cast<uint32_t>(sum >> (op.param * 32u));
 				break;
 			}
 			case SrtTraceOp::Select:
-				if ((v[0] != 0u ? 1u : 2u) != op.param) {
+				if ((load_arg(op.args[0]) != 0u ? 1u : 2u) != op.param) [[unlikely]] {
 					m_fail = "guard: select";
 					return false;
 				}
-				value = v[1];
+				value = load_arg(op.args[1]);
 				break;
+			case SrtTraceOp::Pure: {
+				uint64_t v[5];
+				const uint32_t cnt = op.count;
+				for (uint32_t j = 0; j < cnt; j++) {
+					v[j] = load_arg(op.args[j]);
+				}
+				ok = m_walkers[op.walker]->EvaluateInstWithOperands(
+				    *op.inst, value, [&](size_t arg, uint64_t& out) {
+					    if (arg >= cnt) return false;
+					    out = v[arg];
+					    return true;
+				    });
+				break;
+			}
 			case SrtTraceOp::RawRead: {
 				const bool buffer    = (op.flags & FlagBuffer) != 0u;
+				uint64_t   v[4] {};
+				for (uint32_t j = 0; j < op.count; j++) {
+					v[j] = load_arg(op.args[j]);
+				}
 				uint64_t   address   = 0;
 				uint64_t   available = 0;
-				ok = ComputeRawAddress(buffer, op.imm, v[0], v[1], v[2], buffer ? v[3] : 0u, address,
-				                       available) &&
+				auto&      walker    = *m_walkers[op.walker];
+				ok = ComputeRawAddress(buffer, op.imm, v[0], v[1], v[2], buffer ? v[3] : 0u, address, available) &&
 				     walker.ReadRawWord(address, value);
 				break;
 			}
 			case SrtTraceOp::FlatRun: {
-				// The run's words: the values EvaluateFlatRun gave these slots, however it batched
-				// them (the walk's batches depend on where pages end; the words do not). Each word
-				// must lie inside the buffer, as its own evaluation requires. Words are read with the
-				// clean probe, page by page, or one by one where a probe cannot serve them (as the
-				// walk does); any failed read leaves the slots to the walk.
 				const bool buffer    = (op.flags & FlagBuffer) != 0u;
 				const auto words     = static_cast<uint32_t>(op.param);
+				uint64_t   v[4] {};
+				for (uint32_t j = 0; j < op.count; j++) {
+					v[j] = load_arg(op.args[j]);
+				}
 				uint64_t   address   = 0;
 				uint64_t   available = 0;
-				if (!ComputeRawAddress(buffer, op.imm, v[0], v[1], v[2], buffer ? v[3] : 0u,
-				                       address, available)) {
+				if (!ComputeRawAddress(buffer, op.imm, v[0], v[1], v[2], buffer ? v[3] : 0u, address, available)) [[unlikely]] {
 					m_fail = "guard: flat run bounds";
 					return false;
 				}
-				if (address == OutOfRangeReadAddress && words == 1u) {
-					// A one-word run past the buffer's records reads 0, as the walk does.
+				if (address == OutOfRangeReadAddress && words == 1u) [[unlikely]] {
 					stash[0] = 0u;
 					value    = 0u;
 					break;
 				}
 				if (static_cast<uint64_t>(words) * sizeof(uint32_t) > available ||
-				    address > AddressMask - static_cast<uint64_t>(words) * sizeof(uint32_t)) {
+				    address > AddressMask - static_cast<uint64_t>(words) * sizeof(uint32_t)) [[unlikely]] {
 					m_fail = "guard: flat run bounds";
 					return false;
 				}
 				constexpr uint64_t gpu_limit = uint64_t {1} << 40u;
+				auto&              walker    = *m_walkers[op.walker];
 				const auto&        runtime   = walker.m_runtime;
 				for (uint32_t done = 0; done < words;) {
 					const auto at    = address + static_cast<uint64_t>(done) * sizeof(uint32_t);
@@ -3671,13 +3682,11 @@ bool SrtTraceSession::RunOps(uint32_t end) {
 					const auto bytes = static_cast<uint64_t>(chunk) * sizeof(uint32_t);
 					if (runtime.try_read_clean_backing != nullptr && at != 0 && at < gpu_limit &&
 					    bytes < gpu_limit - at &&
-					    runtime.try_read_clean_backing(runtime.userdata, at, {stash + done, chunk})) {
+					    runtime.try_read_clean_backing(runtime.userdata, at, {stash + done, chunk})) [[likely]] {
 						ObserveSrtRead(runtime, at, {stash + done, chunk}, true);
 						done += chunk;
 						continue;
 					}
-					// No batched probe here (outside the GPU range, or not clean as a whole): the
-					// walk reads such words one by one, as here.
 					for (uint32_t k = 0; k < chunk; k++) {
 						uint64_t word = 0;
 						if (!walker.ReadRawWord(at + static_cast<uint64_t>(k) * sizeof(uint32_t), word)) {
@@ -3691,9 +3700,8 @@ bool SrtTraceSession::RunOps(uint32_t end) {
 				value = stash[0];
 				break;
 			}
-			case SrtTraceOp::FlatMember: value = stash[op.param]; break;
 		}
-		if (!ok) {
+		if (!ok) [[unlikely]] {
 			m_fail = op.kind == SrtTraceOp::RawRead ? "guard: read failed" : "guard: evaluation failed";
 			return false;
 		}

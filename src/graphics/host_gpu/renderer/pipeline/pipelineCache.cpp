@@ -219,7 +219,12 @@ std::string PipelineCacheTitleId() {
 	std::string title_id;
 	if ((!Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id) || title_id.empty()) &&
 	    (!Loader::SystemContentParamSfoGetString("CONTENT_ID", &title_id) || title_id.empty())) {
-		return {};
+		if (const auto* fallback = std::getenv("ASTROHYBRID_CACHE_TITLE_ID");
+		    fallback != nullptr && *fallback != '\0') {
+			title_id = fallback;
+		} else {
+			return {};
+		}
 	}
 	if (!std::ranges::all_of(title_id, [](unsigned char c) {
 		    return std::isalnum(c) != 0 || c == '-' || c == '_';
@@ -7228,7 +7233,7 @@ const ShaderRecompiler::IR::ResourceSnapshot& NoPrewarmResources() {
 std::string BootLevelMarker() {
 	if (const auto* level = std::getenv("KYTY_PIPELINE_JOURNAL_LEVEL"); level != nullptr) return level;
 	if (PipelineCacheTitleId().empty()) return {}; // no game (tests): no file system mounts
-	const auto path = LibKernel::FileSystem::GetRealFilename("/app0/args.txt");
+	const std::string path = "app0/args.txt";
 	if (path.empty()) return {};
 	std::ifstream in(path);
 	std::string   token;
@@ -8284,7 +8289,10 @@ void PipelineCache::InitializePipelineList() {
 		return;
 	}
 	// A game folder's file, or a member of a game archive (a .zar game: "<game>.zar!/eboot.bin").
-	const auto executable = PipelineListExecutable();
+	auto executable = PipelineListExecutable();
+	if (executable.empty()) {
+		executable = std::filesystem::path("app0") / "eboot.bin";
+	}
 	PipelineListGameFile code_file(executable);
 	if (executable.empty() || !code_file.Ok()) {
 		PipelineCacheLog("Pipeline list: the game executable ({}) cannot be read: ignored",

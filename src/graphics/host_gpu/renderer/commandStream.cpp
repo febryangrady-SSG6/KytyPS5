@@ -50,10 +50,13 @@ bool Spin(uint64_t spin_ns, Done&& done) {
 	const auto start = NowNs();
 	for (uint32_t i = 1;; i++) {
 		CpuRelax();
+		CpuRelax();
+		CpuRelax();
+		CpuRelax();
 		if (done()) {
 			return true;
 		}
-		if ((i & 63u) == 0 && NowNs() - start >= spin_ns) {
+		if ((i & 127u) == 0 && NowNs() - start >= spin_ns) {
 			return false;
 		}
 	}
@@ -1271,6 +1274,35 @@ void Encoder::pushDescriptorSetKHR(vk::PipelineBindPoint point, vk::PipelineLayo
 	PutDescriptorWrites(w, count, writes, infos);
 	Close(w,
 	      m_options.verify ? VerifyHash::PushDescriptorSet(point, layout, set, count, writes) : 0);
+}
+
+Encoder::PushDescriptorSlots Encoder::openPushDescriptorSet(vk::PipelineBindPoint point,
+                                                            vk::PipelineLayout layout, uint32_t set,
+                                                            uint32_t write_count, uint32_t info_count) {
+	EXIT_IF(m_rd_open);
+	auto w = Open(Op::PushDescriptorSet,
+	              Sz<PushDescriptorSetPacket>() + Arr<DescriptorWriteRecord>(write_count) +
+	                  Arr<DescriptorInfo>(info_count),
+	              false);
+	w.Put(PushDescriptorSetPacket {layout, point, set, write_count, info_count});
+	PushDescriptorSlots slots;
+	slots.records = reinterpret_cast<DescriptorWriteRecord*>(w.Cursor());
+	w.Skip(sizeof(DescriptorWriteRecord) * write_count);
+	slots.infos = reinterpret_cast<DescriptorInfo*>(w.Cursor());
+	w.Skip(sizeof(DescriptorInfo) * info_count);
+	m_rd_open   = true;
+	m_rd_base   = reinterpret_cast<uint8_t*>(w.GetHeader());
+	m_rd_size   = w.Size();
+	m_rd_start  = 0;
+	m_rd_verify = w.Verify();
+	return slots;
+}
+
+void Encoder::closePushDescriptorSet() {
+	EXIT_IF(!m_rd_open);
+	m_rd_open = false;
+	Writer w(m_rd_base, m_rd_size, m_rd_size, m_rd_verify);
+	Close(w, 0);
 }
 
 void Encoder::updateDescriptorSets(vk::DescriptorSet set, uint32_t count,

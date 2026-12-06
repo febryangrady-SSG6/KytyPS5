@@ -336,6 +336,11 @@ public:
 		uint64_t  touched = UINT64_MAX;
 	};
 	[[nodiscard]] KeepStamp KeepBegin() const noexcept;
+	void TouchBufferIfNeeded(Buffer& buffer) noexcept {
+		if (buffer.lru_tick < m_gc_tick) [[unlikely]] {
+			TouchBuffer(buffer);
+		}
+	}
 	// True when `kept` now holds a result a later KeepValid may return.
 	bool KeepCapture(KeptRead& kept, const KeepStamp& stamp, uint64_t vaddr, uint64_t size, BufferId id,
 	                 const std::pair<Buffer*, uint64_t>& result);
@@ -863,24 +868,42 @@ private:
 	// One 64-byte line per slot (the table is cache-line aligned). Ranges of 4 GiB or more are
 	// never memoized (no storage binding is that large).
 	struct alignas(64) BindingMemo {
-		uint64_t        vaddr     = 0;
-		uint32_t        size      = 0;
-		BindingMemoKind kind      = BindingMemoKind::Empty;
-		// KYTY_BINDING_CROSS_SETTLED: a cross-epoch check (relaxed and locked CPU-dirty queries)
-		// passed under `signature`.
-		bool            settled   = false;
-		uint64_t        epoch     = 0;
-		uint64_t        signature = 0;
-		uint64_t        guard     = 0; // stream: tick; cached: buffer structure epoch
-		uint64_t        offset    = 0;
-		Buffer*         buffer    = nullptr; // the cache buffer (or the stream buffer)
-		uint64_t        touched   = UINT64_MAX; // cached: the GC tick of the memo's last touch
+		static constexpr uint64_t kVaddrMask    = (uint64_t {1} << 48u) - 1u;
+		static constexpr uint32_t kKindShift    = 48u;
+		static constexpr uint64_t kKindMask     = uint64_t {3} << kKindShift;
+		static constexpr uint64_t kSettledBit   = uint64_t {1} << 50u;
+
+		uint64_t vaddr_flags = 0; // low 48b: vaddr, bits 48..49: BindingMemoKind, bit 50: settled
+		uint32_t size        = 0;
+		uint32_t touched     = UINT32_MAX; // cached: low 32b of GC tick of the memo's last touch
+		uint64_t epoch       = 0;
+		uint64_t signature   = 0;
+		uint64_t guard       = 0; // stream: tick; cached: buffer structure epoch
+		uint64_t offset      = 0;
+		Buffer*  buffer      = nullptr; // the cache buffer (or the stream buffer)
+		uint64_t any_serial  = 0;       // RegionManager::AnySerial() when signature was validated
+
+		[[nodiscard]] uint64_t Vaddr() const noexcept { return vaddr_flags & kVaddrMask; }
+		[[nodiscard]] BindingMemoKind Kind() const noexcept {
+			return static_cast<BindingMemoKind>((vaddr_flags >> kKindShift) & 3u);
+		}
+		[[nodiscard]] bool Settled() const noexcept { return (vaddr_flags & kSettledBit) != 0; }
+		void SetKey(uint64_t vaddr, BindingMemoKind kind, bool settled = false) noexcept {
+			vaddr_flags = (vaddr & kVaddrMask) | (static_cast<uint64_t>(kind) << kKindShift) |
+			              (settled ? kSettledBit : 0u);
+		}
+		void SetKind(BindingMemoKind kind) noexcept {
+			vaddr_flags = (vaddr_flags & ~kKindMask) | (static_cast<uint64_t>(kind) << kKindShift);
+		}
+		void SetSettled(bool settled) noexcept {
+			vaddr_flags = settled ? (vaddr_flags | kSettledBit) : (vaddr_flags & ~kSettledBit);
+		}
 	};
 	static_assert(sizeof(BindingMemo) == 64);
 	static constexpr uint64_t BindingMemoMaxSize = uint64_t {1} << 32u;
 	static constexpr size_t BindingMemoSlots = 2048;
 	// KYTY_CP_COMMIT=bindslots: 32,768 slots, indexed by the hash's top 15 bits (11 above).
-	static constexpr size_t BindingMemoSlotsLarge = 32768;
+	static constexpr size_t BindingMemoSlotsLarge = 65536;
 	static uint64_t BindingMemoHash(uint64_t vaddr, uint64_t size) noexcept {
 		return (vaddr >> 4u) * 0x9e3779b97f4a7c15ull ^ size * 0xc2b2ae3d27d4eb4full;
 	}
@@ -923,7 +946,7 @@ private:
 	// verify: the normal path runs as well and decides the binding; a different buffer or offset
 	// while the signature is unchanged is a mismatch (BindingLeanMissVerifyMismatches; exit stops).
 	[[nodiscard]] bool TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
-	                                   uint64_t before, BufferId id,
+	                                   uint64_t before, uint64_t cur_any, BufferId id,
 	                                   std::pair<Buffer*, uint64_t>& result);
 	void RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, uint64_t before,
 	                   const std::pair<Buffer*, uint64_t>& result, BufferId id);

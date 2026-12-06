@@ -124,7 +124,9 @@ void MonitorThread() {
 	uint64_t   last_trace_ms = 0;
 	for (;;) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+#if defined(__EXCEPTIONS)
 		try {
+#endif
 			const auto now    = ClockMs();
 			const auto frames = g_frames.load(std::memory_order_relaxed);
 			const auto lines  = detector.Step(now, frames, g_read_bytes.load(std::memory_order_relaxed),
@@ -139,9 +141,11 @@ void MonitorThread() {
 				                  g_builds_in_flight.load(std::memory_order_relaxed),
 				                  g_builds_started.load(std::memory_order_relaxed), detector.Loading() ? 1 : 0));
 			}
+#if defined(__EXCEPTIONS)
 		} catch (...) {
 			// Logging must never change emulation.
 		}
+#endif
 	}
 }
 
@@ -149,10 +153,14 @@ void EnsureMonitor() {
 	static std::once_flag once;
 	std::call_once(once, [] {
 		if (!Enabled()) return;
+#if defined(__EXCEPTIONS)
 		try {
 			std::thread(MonitorThread).detach();
 		} catch (...) {
 		}
+#else
+		std::thread(MonitorThread).detach();
+#endif
 	});
 }
 
@@ -187,7 +195,9 @@ int64_t LoadingEndNs(uint32_t n) {
 
 void GuestWrite(int fd, const void* data, size_t size) {
 	if (!GuestConsoleEnabled() || data == nullptr || size == 0 || (fd != 1 && fd != 2)) return;
+#if defined(__EXCEPTIONS)
 	try {
+#endif
 		std::vector<std::string> lines;
 		{
 			auto&            buffers = Buffers();
@@ -196,8 +206,10 @@ void GuestWrite(int fd, const void* data, size_t size) {
 			      Seconds(), lines);
 		}
 		for (const auto& line: lines) Print(line);
+#if defined(__EXCEPTIONS)
 	} catch (...) {
 	}
+#endif
 }
 
 void NoteFlip() {

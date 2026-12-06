@@ -60,6 +60,16 @@ public:
 	static constexpr uint32_t MaxDigests = 64;
 	static constexpr uint64_t PageSize = 4096;
 
+	// Pre-reserve common working buffers to avoid per-draw reallocations.
+	ReadSet() {
+		m_reads.reserve(128);
+		m_bytes.reserve(2048);
+		m_ranges.reserve(64);
+		m_range_offsets.reserve(64);
+		m_merged.reserve(2048);
+		m_order.reserve(128);
+	}
+
 	void Reset() noexcept {
 		m_reads.clear();
 		m_bytes.clear();
@@ -189,7 +199,19 @@ public:
 		};
 		// Reads often come in address order: then the identity order is the sorted one.
 		if (!std::is_sorted(m_order.begin(), m_order.end(), before)) {
-			std::sort(m_order.begin(), m_order.end(), before);
+			if (m_order.size() <= 48) {
+				for (size_t i = 1; i < m_order.size(); i++) {
+					const uint32_t key = m_order[i];
+					size_t         j   = i;
+					while (j > 0 && before(key, m_order[j - 1])) {
+						m_order[j] = m_order[j - 1];
+						j--;
+					}
+					m_order[j] = key;
+				}
+			} else {
+				std::sort(m_order.begin(), m_order.end(), before);
+			}
 		}
 		m_ranges.clear();
 		m_range_offsets.clear();
@@ -408,15 +430,18 @@ private:
 			}
 			if (end > range.end) {
 				const auto tail = end - range.end;
-				m_merged.insert(m_merged.end(), bytes + (range.end - address),
-				                bytes + (range.end - address) + tail);
+				const auto old  = m_merged.size();
+				m_merged.resize(old + tail);
+				std::memcpy(m_merged.data() + old, bytes + (range.end - address), tail);
 				range.end = end;
 			}
 			return;
 		}
 		m_ranges.push_back({address, end});
 		m_range_offsets.push_back(static_cast<uint32_t>(m_merged.size()));
-		m_merged.insert(m_merged.end(), bytes, bytes + size);
+		const auto old = m_merged.size();
+		m_merged.resize(old + size);
+		std::memcpy(m_merged.data() + old, bytes, size);
 	}
 
 	// The ranges merged so far become the plain path's reads (each range one read of its merged

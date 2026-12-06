@@ -1345,6 +1345,9 @@ public:
 		m_backing = nullptr;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		for (const auto& [start, size]: m_owned) {
+			if (std::find(m_adopted.begin(), m_adopted.end(), std::make_pair(start, size)) != m_adopted.end()) {
+				continue;
+			}
 			const auto end     = start + size;
 			auto       current = start;
 			while (current < end) {
@@ -2181,6 +2184,19 @@ private:
 		const auto         guest_end         = HOST_USER_MAX + 1u;
 		auto               next_addr         = HOST_SYSTEM_MANAGED_MIN;
 
+		for (const auto& [start, size]: g_host_placeholders) {
+			MEMORY_BASIC_INFORMATION info {};
+			EXIT_IF(VirtualQuery(reinterpret_cast<const void*>(start), &info, sizeof(info)) == 0);
+			EXIT_IF(info.State != MEM_RESERVE || reinterpret_cast<uint64_t>(info.BaseAddress) != start ||
+			        static_cast<uint64_t>(info.RegionSize) < size);
+			AddFreeUnlocked(start, size);
+			m_owned.emplace_back(start, size);
+			m_adopted.emplace_back(start, size);
+		}
+		if (!g_host_placeholders.empty()) {
+			next_addr = guest_end;
+		}
+
 		while (next_addr < guest_end) {
 			MEMORY_BASIC_INFORMATION info {};
 			if (VirtualQuery(reinterpret_cast<const void*>(next_addr), &info, sizeof(info)) == 0) {
@@ -2219,6 +2235,15 @@ private:
 		    {HOST_SYSTEM_RESERVED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
 		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
 		}};
+
+		// AstroHybrid: ranges the host's guest arena already holds as PROT_NONE reservations.
+		// Adopting them as free lets Kyty's mprotect/mmap use them without reserving them first.
+		for (const auto& [start, size]: g_host_placeholders) {
+			EXIT_IF(size == 0);
+			AddFreeUnlocked(start, size);
+			m_owned.emplace_back(start, size);
+			m_adopted.emplace_back(start, size);
+		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 		std::vector<std::pair<uint64_t, uint64_t>> occupied;
@@ -2462,6 +2487,7 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>> m_owned;
 	// AddLiveStack's ranges (KYTY_TRACKER_SPARE), host-page aligned: start to end.
 	std::multimap<uint64_t, uint64_t>          m_live_stacks;
+	std::vector<std::pair<uint64_t, uint64_t>> m_adopted;
 	uint64_t                                   m_granularity = 0x10000;
 	GuestBackingStore*                         m_backing     = nullptr;
 };

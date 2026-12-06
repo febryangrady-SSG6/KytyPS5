@@ -1704,11 +1704,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_bda_epoch_verify = m_bda_epoch_skip && m_bda_incremental_sync ? BdaEpochVerifyMode() : 0;
 	if (SyncEpoch::Enabled() && BindingEpochMemoEnabled()) {
 		const bool large      = CpCommit::Enabled(CpCommit::Part::BindSlots);
-		m_binding_memo_shift  = large ? 49u : 53u;
+		m_binding_memo_shift  = large ? 48u : 53u;
 		m_binding_memo        = std::make_unique<BindingMemo[]>(large ? BindingMemoSlotsLarge
 		                                                              : BindingMemoSlots);
 		m_binding_memo_verify = BindingEpochMemoVerifyMode();
 		m_binding_memo_cross  = BindingMemoCrossEpochEnabled();
+		RegionManager::EnableAnySerial();
 	}
 	MemoryTracker::SetFaultAheadOverride(FaultAheadOverridePages());
 	MemoryTracker::SetSequentialAhead(g_fault_ahead_sequential.Get() != 0);
@@ -4864,16 +4865,53 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 		const auto generation = g_binding_hot_generation.load(std::memory_order_relaxed);
 		if (generation == UINT64_MAX || m_binding_hot_generation != generation) {
 			for (auto& entry: m_binding_hot_memo) {
-				entry.kind = BindingMemoKind::Empty;
+				entry.SetKind(BindingMemoKind::Empty);
 			}
 			m_binding_hot_generation = generation;
 		}
 	}
 	auto& full = BindingMemoSlot(vaddr, size);
-	auto& hot  = BindingHotMemoSlot(vaddr, size);
-	const bool hot_key = m_binding_hot_enabled && hot.kind != BindingMemoKind::Empty &&
-	                     hot.vaddr == vaddr && hot.size == size;
-	auto& memo = hot_key ? hot : full;
+	auto* hot_ptr = m_binding_hot_enabled ? &BindingHotMemoSlot(vaddr, size) : nullptr;
+	const bool hot_key = hot_ptr != nullptr && hot_ptr->Kind() != BindingMemoKind::Empty &&
+	                     hot_ptr->Vaddr() == vaddr && hot_ptr->size == size;
+	auto& memo = hot_key ? *hot_ptr : full;
+	const auto epoch   = SyncEpoch::Current();
+	const auto cur_any = RegionManager::AnySerial();
+	const bool key     = memo.Kind() != BindingMemoKind::Empty && memo.Vaddr() == vaddr && memo.size == size;
+	// Global-epoch fast path: if no region serial anywhere moved since this memo's signature was
+	// validated, RangeSignature(vaddr, size) is guaranteed unchanged — skip MemoryTracker lookup.
+	// Also covers cross-epoch settled cached buffers (Settled() + unchanged global serial).
+	const bool fast_epoch_ok = memo.epoch == epoch ||
+	                           (memo.Settled() && memo.Kind() == BindingMemoKind::Cached &&
+	                            m_binding_memo_cross && g_binding_cross_settled.Get() == 1);
+	if (key && cur_any != 0 && memo.any_serial == cur_any && fast_epoch_ok && m_binding_memo_verify == 0 &&
+	    !BindingMemoStatsEnabled() && !BufferLookupStats::Enabled()) [[likely]] {
+		const bool stream = memo.Kind() == BindingMemoKind::Stream;
+		if (memo.guard == (stream ? m_scheduler.CurrentTick()
+		                          : m_bda_structure_epoch.load(std::memory_order_acquire))) [[likely]] {
+			m_last_read_hit = true;
+			if (memo.epoch != epoch) [[unlikely]] {
+				m_cross_epoch_totals.fast++;
+				m_binding_memo_totals.cross_hits++;
+				memo.epoch = epoch;
+			}
+			if (stream) [[unlikely]] {
+				m_binding_memo_totals.stream_hits++;
+				return {&m_stream_buffer, memo.offset};
+			}
+			m_binding_memo_totals.cached_hits++;
+			const auto gc_tick32 = static_cast<uint32_t>(m_gc_tick);
+			if (!g_binding_memo_touch.On()) [[unlikely]] {
+				TouchBuffer(*memo.buffer);
+			} else if (memo.touched != gc_tick32) [[unlikely]] {
+				TouchBuffer(*memo.buffer);
+				memo.touched = gc_tick32;
+			} else {
+				m_binding_memo_totals.touch_skips++;
+			}
+			return {memo.buffer, memo.offset};
+		}
+	}
 	if (!hot_key && g_binding_memo_prefetch.On()) {
 #if defined(__clang__) || defined(__GNUC__)
 		__builtin_prefetch(&memo, 0, 3);
@@ -4882,12 +4920,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 #endif
 	}
 	const auto sig_start = CommitStats::StepsEnabled() ? CommitStats::Now() : 0;
-	const auto epoch  = SyncEpoch::Current();
 	const auto before = m_memory_tracker.RangeSignature(vaddr, size);
-	if (sig_start != 0) {
+	if (sig_start != 0) [[unlikely]] {
 		CommitStats::AddSub(CommitStats::Sub::ReadSig, CommitStats::Now() - sig_start);
 	}
-	const bool key    = memo.kind != BindingMemoKind::Empty && memo.vaddr == vaddr && memo.size == size;
 	BindingMemoStats* stats = nullptr;
 	if (BindingMemoStatsEnabled()) [[unlikely]] {
 		stats = &GetBindingMemoStats();
@@ -4898,24 +4934,24 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 	if (BufferLookupStats::Enabled() && BufferLookupStats::KeysEnabled()) [[unlikely]] {
 		BufferLookupStats::NoteKey(vaddr, size, m_memory_tracker.Frame());
 	}
-	if (before == 0 || !key) {
+	if (before == 0 || !key) [[unlikely]] {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoMissSlot);
 		if (stats != nullptr) {
 			(before == 0 ? stats->no_region
-			             : memo.kind == BindingMemoKind::Empty ? stats->empty : stats->other_key)++;
+			             : memo.Kind() == BindingMemoKind::Empty ? stats->empty : stats->other_key)++;
 		}
 		BufferLookupStats::AddMiss(before == 0                            ? LookupMiss::NoRegion
-		                           : memo.kind == BindingMemoKind::Empty ? LookupMiss::Empty
-		                                                                  : LookupMiss::OtherKey);
-	} else if (memo.signature != before) {
+		                           : memo.Kind() == BindingMemoKind::Empty ? LookupMiss::Empty
+		                                                                   : LookupMiss::OtherKey);
+	} else if (memo.signature != before) [[unlikely]] {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoMissSignature);
 		if (stats != nullptr) {
 			stats->signature++;
 		}
 		BufferLookupStats::AddMiss(LookupMiss::Signature);
-	} else if (const bool stream = memo.kind == BindingMemoKind::Stream;
+	} else if (const bool stream = memo.Kind() == BindingMemoKind::Stream;
 	           memo.guard != (stream ? m_scheduler.CurrentTick()
-	                                 : m_bda_structure_epoch.load(std::memory_order_acquire))) {
+	                                 : m_bda_structure_epoch.load(std::memory_order_acquire))) [[unlikely]] {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoMissGuard);
 		if (stats != nullptr) {
 			stats->guard++;
@@ -4939,10 +4975,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 			// signature comparison still runs. 2 (verify) runs the queries too and counts the
 			// checks where they would reject.
 			const auto settled_mode = g_binding_cross_settled.Get();
-			const bool settled      = settled_mode != 0 && !stream && m_binding_memo_cross && memo.settled;
+			const bool settled      = settled_mode != 0 && !stream && m_binding_memo_cross && memo.Settled();
 			if (settled && settled_mode == 1) {
 				m_cross_epoch_totals.fast++;
-				cross = m_memory_tracker.RangeSignature(vaddr, size) == before;
+				cross = (cur_any != 0 && RegionManager::AnySerial() == cur_any) ||
+				        m_memory_tracker.RangeSignature(vaddr, size) == before;
 			} else {
 				cross = !stream && m_binding_memo_cross &&
 				        QueryUploadSnapshot(m_memory_tracker, vaddr, size, relaxed, cpu_only) &&
@@ -4969,7 +5006,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 				}
 			}
 			if (cross) {
-				memo.settled = true;
+				memo.SetSettled(true);
 			}
 			if (!cross) {
 				if (stats != nullptr) {
@@ -4990,11 +5027,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 		}
 		if (memo.epoch == epoch) {
 			m_last_read_hit = true;
-			if (m_binding_hot_enabled) {
+			memo.any_serial = cur_any;
+			if (hot_ptr != nullptr) [[unlikely]] {
 				if (hot_key) {
 					m_binding_memo_totals.hot_hits++;
 				} else {
-					hot = memo;
+					*hot_ptr = memo;
 				}
 			}
 			std::pair<Buffer*, uint64_t> hit {nullptr, memo.offset};
@@ -5016,9 +5054,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 					TouchBuffer(*hit.first);
 				} else {
 					// KYTY_BINDING_MEMO_TOUCH (bufferCache.h).
-					if (memo.touched != m_gc_tick) {
+					const auto gc_tick32 = static_cast<uint32_t>(m_gc_tick);
+					if (memo.touched != gc_tick32) {
 						TouchBuffer(*hit.first);
-						memo.touched = m_gc_tick;
+						memo.touched = gc_tick32;
 					} else {
 						m_binding_memo_totals.touch_skips++;
 					}
@@ -5037,7 +5076,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 		id = FindBuffer(vaddr, size);
 	}
 	if (std::pair<Buffer*, uint64_t> lean {};
-	    g_binding_lean_miss.On() && TryLeanReadMiss(vaddr, size, epoch, before, id, lean)) {
+	    g_binding_lean_miss.On() && TryLeanReadMiss(vaddr, size, epoch, before, cur_any, id, lean)) {
 		return lean;
 	}
 	BufferId                     obtained {};
@@ -5078,10 +5117,10 @@ bool BufferCache::KeepCapture(KeptRead& kept, const KeepStamp& stamp, uint64_t v
 	// cache-buffer result taken or recorded under the stamp's epoch and buffer structure.
 	const auto& full    = BindingMemoSlot(vaddr, size);
 	const auto& hot     = BindingHotMemoSlot(vaddr, size);
-	const bool  hot_key = m_binding_hot_enabled && hot.kind != BindingMemoKind::Empty && hot.vaddr == vaddr &&
+	const bool  hot_key = m_binding_hot_enabled && hot.Kind() != BindingMemoKind::Empty && hot.Vaddr() == vaddr &&
 	                     hot.size == size;
 	const auto& memo    = hot_key ? hot : full;
-	if (memo.kind != BindingMemoKind::Cached || memo.vaddr != vaddr || memo.size != size ||
+	if (memo.Kind() != BindingMemoKind::Cached || memo.Vaddr() != vaddr || memo.size != size ||
 	    memo.epoch != stamp.epoch || memo.guard != stamp.structure || memo.buffer != result.first ||
 	    memo.offset != result.second) {
 		return false;
@@ -5112,10 +5151,10 @@ bool BufferCache::KeepValid(KeptRead& kept, uint64_t vaddr, uint64_t size, Buffe
 	const auto& full       = BindingMemoSlot(vaddr, size);
 	const auto& hot        = BindingHotMemoSlot(vaddr, size);
 	const bool  hot_key    = g_binding_hot_memo.On() && generation != UINT64_MAX &&
-	                     m_binding_hot_generation == generation && hot.kind != BindingMemoKind::Empty &&
-	                     hot.vaddr == vaddr && hot.size == size;
+	                     m_binding_hot_generation == generation && hot.Kind() != BindingMemoKind::Empty &&
+	                     hot.Vaddr() == vaddr && hot.size == size;
 	const auto& memo       = hot_key ? hot : full;
-	if (memo.kind != BindingMemoKind::Cached || memo.vaddr != vaddr || memo.size != size ||
+	if (memo.Kind() != BindingMemoKind::Cached || memo.Vaddr() != vaddr || memo.size != size ||
 	    memo.epoch != kept.stamp.epoch || memo.guard != kept.stamp.structure || memo.buffer != kept.buffer ||
 	    memo.offset != kept.offset) {
 		return false;
@@ -5129,15 +5168,18 @@ bool BufferCache::KeepValid(KeptRead& kept, uint64_t vaddr, uint64_t size, Buffe
 }
 
 bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch, uint64_t before,
-                                  BufferId id, std::pair<Buffer*, uint64_t>& result) {
+                                  uint64_t cur_any, BufferId id, std::pair<Buffer*, uint64_t>& result) {
 	if (before == 0 || !m_relaxed_queries || IsBufferInvalid(id) ||
 	    !m_slot_buffers[id].IsInBounds(vaddr, size)) {
 		return false;
 	}
 	const BufferLookupStats::PartScope lean_scope(BufferLookupStats::Part::ReadNow);
 	bool cpu_dirty = true;
-	if (!m_memory_tracker.QueryCpuDirtyRelaxed(vaddr, size, cpu_dirty) || cpu_dirty ||
-	    m_memory_tracker.RangeSignature(vaddr, size) != before) {
+	if (!m_memory_tracker.QueryCpuDirtyRelaxed(vaddr, size, cpu_dirty) || cpu_dirty) {
+		return false;
+	}
+	const bool serial_unchanged = cur_any != 0 && RegionManager::AnySerial() == cur_any;
+	if (!serial_unchanged && m_memory_tracker.RangeSignature(vaddr, size) != before) {
 		return false;
 	}
 	const auto structure = m_bda_structure_epoch.load(std::memory_order_acquire);
@@ -5178,19 +5220,21 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
 	}
 	TouchBuffer(buffer);
 	// RecordBinding's cache-buffer entry, with the signature the decision was taken under.
-	BindingMemo entry;
-	entry.vaddr     = vaddr;
-	entry.size      = static_cast<uint32_t>(size);
-	entry.epoch     = epoch;
-	entry.offset    = result.second;
-	entry.signature = before;
-	entry.guard     = structure;
-	entry.buffer    = &buffer;
-	entry.touched   = m_gc_tick;
-	entry.kind      = BindingMemoKind::Cached;
-	BindingMemoSlot(vaddr, size) = entry;
-	if (m_binding_hot_enabled) {
-		BindingHotMemoSlot(vaddr, size) = entry;
+	if ((vaddr & ~BindingMemo::kVaddrMask) == 0) {
+		BindingMemo entry;
+		entry.SetKey(vaddr, BindingMemoKind::Cached, false);
+		entry.size       = static_cast<uint32_t>(size);
+		entry.epoch      = epoch;
+		entry.offset     = result.second;
+		entry.signature  = before;
+		entry.guard      = structure;
+		entry.buffer     = &buffer;
+		entry.touched    = static_cast<uint32_t>(m_gc_tick);
+		entry.any_serial = serial_unchanged ? cur_any : 0;
+		BindingMemoSlot(vaddr, size) = entry;
+		if (m_binding_hot_enabled) {
+			BindingHotMemoSlot(vaddr, size) = entry;
+		}
 	}
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoRecords);
 	m_binding_memo_totals.records++;
@@ -5199,26 +5243,28 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
 
 void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, uint64_t before,
                                 const std::pair<Buffer*, uint64_t>& result, BufferId id) {
-	if (before == 0) {
+	if (before == 0 || (vaddr & ~BindingMemo::kVaddrMask) != 0) {
 		return; // a tracker region did not exist yet (its creation made the range CPU-dirty)
 	}
 	BindingMemo entry;
-	entry.vaddr  = vaddr;
 	entry.size   = static_cast<uint32_t>(size);
 	entry.epoch  = epoch;
 	entry.offset = result.second;
 	entry.buffer = result.first;
 	if (result.first == &m_stream_buffer) {
 		// The decision and the copy saw one tracker state: no transition since `before`.
+		const auto any_before = RegionManager::AnySerial();
 		if (m_memory_tracker.RangeSignature(vaddr, size) != before) {
 			return;
 		}
-		entry.signature = before;
-		entry.guard     = m_scheduler.CurrentTick();
-		entry.kind      = BindingMemoKind::Stream;
+		entry.SetKey(vaddr, BindingMemoKind::Stream, false);
+		entry.signature  = before;
+		entry.guard      = m_scheduler.CurrentTick();
+		entry.any_serial = any_before;
 	} else {
-		const auto structure = m_bda_structure_epoch.load(std::memory_order_acquire);
-		const auto after     = m_memory_tracker.RangeSignature(vaddr, size);
+		const auto structure  = m_bda_structure_epoch.load(std::memory_order_acquire);
+		const auto any_before = RegionManager::AnySerial();
+		const auto after      = m_memory_tracker.RangeSignature(vaddr, size);
 		if (structure == UINT64_MAX || after == 0 || IsBufferInvalid(id) ||
 		    &m_slot_buffers[id] != result.first) {
 			return;
@@ -5233,11 +5279,12 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
 				return;
 			}
 		}
-		entry.signature = after;
-		entry.guard     = structure;
+		entry.SetKey(vaddr, BindingMemoKind::Cached, false);
+		entry.signature  = after;
+		entry.guard      = structure;
 		// The normal path touched the buffer in this tick (ObtainBufferNow).
-		entry.touched   = m_gc_tick;
-		entry.kind      = BindingMemoKind::Cached;
+		entry.touched    = static_cast<uint32_t>(m_gc_tick);
+		entry.any_serial = any_before;
 	}
 	BindingMemoSlot(vaddr, size) = entry;
 	if (m_binding_hot_enabled) {
@@ -5252,7 +5299,7 @@ std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(const BindingMemo&   
                                                            BufferId id, bool cross) {
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoVerifyChecks);
 	m_binding_memo_totals.verify_checks++;
-	const auto vaddr = memo.vaddr;
+	const auto vaddr = memo.Vaddr();
 	const uint64_t size = memo.size;
 	// The tracker bits the hit relied on and the decision the normal path takes from them. A
 	// transition since the hit's signature read (a guest write fault) raced this check.
@@ -5263,7 +5310,7 @@ std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(const BindingMemo&   
 	const auto fresh = ObtainBufferNow(vaddr, size, false, false, id, &obtained);
 	const char* problem = nullptr;
 	bool        race    = false;
-	if (memo.kind == BindingMemoKind::Stream) {
+	if (memo.Kind() == BindingMemoKind::Stream) {
 		if (!decides_stream) {
 			problem = "a stream-copy hit whose range is no longer copied";
 		} else if (fresh.first == &m_stream_buffer) {

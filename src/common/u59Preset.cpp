@@ -18,6 +18,7 @@ bool Parse(std::string_view text, std::vector<Entry>& entries, std::string& erro
 	// game ran on the code defaults): a trailing comma and // comments are accepted, and any other
 	// syntax error names its line and column.
 	nlohmann::json document;
+#if defined(__EXCEPTIONS)
 	try {
 		document = nlohmann::json::parse(text.begin(), text.end(), nullptr, true,
 		                                 /*ignore_comments=*/true, /*ignore_trailing_commas=*/true);
@@ -29,6 +30,14 @@ bool Parse(std::string_view text, std::vector<Entry>& entries, std::string& erro
 		error = fmt::format("not valid JSON ({}); check for a missing comma or quote", what);
 		return false;
 	}
+#else
+	document = nlohmann::json::parse(text.begin(), text.end(), nullptr, false,
+	                                 /*ignore_comments=*/true, /*ignore_trailing_commas=*/true);
+	if (document.is_discarded()) {
+		error = "not valid JSON";
+		return false;
+	}
+#endif
 	if (!document.is_object()) {
 		error = "not a JSON object";
 		return false;

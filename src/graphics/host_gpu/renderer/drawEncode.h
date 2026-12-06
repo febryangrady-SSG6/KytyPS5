@@ -98,6 +98,8 @@ public:
 			epoch++;
 		}
 		push_constants.valid = false;
+		vertex_buffers.count = UINT32_MAX;
+		index_buffer.buffer  = nullptr;
 	}
 
 	[[nodiscard]] vk::Pipeline BoundPipeline(vk::PipelineBindPoint point) const {
@@ -187,6 +189,16 @@ public:
 			state.bound_set = nullptr;
 			return PushMissFresh;
 		}
+		if (point == vk::PipelineBindPoint::eGraphics && set == 0) {
+			// Graphics draws almost never repeat identical descriptor sets across consecutive draws
+			// (Sky Garden avoids 0 pushes); skip the per-draw deep copy of writes/buffers/images.
+			sink.pushDescriptorSetKHR(point, layout, set, count, writes);
+			descriptor_epochs[Index(point)]++;
+			Profiler::CountFrameEvent(Profiler::FrameEvent::DescriptorPushes);
+			state.layout    = nullptr;
+			state.bound_set = nullptr;
+			return PushMissState;
+		}
 		bool   supported    = flags.renderer_batch && set == 0;
 		size_t buffer_count = 0, image_count = 0;
 		for (uint32_t i = 0; supported && i < count; ++i) {
@@ -261,10 +273,65 @@ public:
 		return result;
 	}
 
+	template <typename Sink>
+	void BindVertexBuffers(Sink& sink, uint32_t count, const vk::Buffer* buffers,
+	                       const vk::DeviceSize* offsets, const vk::DeviceSize* sizes) {
+		for (uint32_t i = 0; i < count; i++) {
+			EXIT_IF(buffers[i] == nullptr);
+		}
+		if (count == 0) {
+			return;
+		}
+		if (count <= vertex_buffers.buffers.size() && vertex_buffers.count == count &&
+		    std::memcmp(vertex_buffers.buffers.data(), buffers, count * sizeof(vk::Buffer)) == 0 &&
+		    std::memcmp(vertex_buffers.offsets.data(), offsets, count * sizeof(vk::DeviceSize)) == 0 &&
+		    std::memcmp(vertex_buffers.sizes.data(), sizes, count * sizeof(vk::DeviceSize)) == 0) [[likely]] {
+			return;
+		}
+		sink.bindVertexBuffers2(0, count, buffers, offsets, sizes, nullptr);
+		if (count <= vertex_buffers.buffers.size()) [[likely]] {
+			vertex_buffers.count = count;
+			std::memcpy(vertex_buffers.buffers.data(), buffers, count * sizeof(vk::Buffer));
+			std::memcpy(vertex_buffers.offsets.data(), offsets, count * sizeof(vk::DeviceSize));
+			std::memcpy(vertex_buffers.sizes.data(), sizes, count * sizeof(vk::DeviceSize));
+		} else {
+			vertex_buffers.count = UINT32_MAX;
+		}
+	}
+
+	template <typename Sink>
+	void BindIndexBuffer(Sink& sink, vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) {
+		if (buffer == nullptr) {
+			return;
+		}
+		if (index_buffer.buffer == buffer && index_buffer.offset == offset &&
+		    index_buffer.type == type) [[likely]] {
+			return;
+		}
+		sink.bindIndexBuffer(buffer, offset, type);
+		index_buffer.buffer = buffer;
+		index_buffer.offset = offset;
+		index_buffer.type   = type;
+	}
+
+	struct VertexBufferShadow {
+		uint32_t                        count = UINT32_MAX;
+		std::array<vk::Buffer, 32>      buffers {};
+		std::array<vk::DeviceSize, 32>  offsets {};
+		std::array<vk::DeviceSize, 32>  sizes {};
+	};
+	struct IndexBufferShadow {
+		vk::Buffer     buffer = nullptr;
+		vk::DeviceSize offset = 0;
+		vk::IndexType  type   = vk::IndexType::eUint16;
+	};
+
 	std::array<vk::Pipeline, 2>    bound_pipelines {};
 	std::array<DescriptorState, 2> descriptor_states;
 	std::array<uint64_t, 2>        descriptor_epochs {};
 	PushConstantState              push_constants;
+	VertexBufferShadow             vertex_buffers;
+	IndexBufferShadow              index_buffer;
 
 private:
 	[[nodiscard]] static bool IsBufferType(vk::DescriptorType type) {

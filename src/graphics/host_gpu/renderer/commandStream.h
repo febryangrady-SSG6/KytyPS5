@@ -661,6 +661,16 @@ public:
 		}
 		return reinterpret_cast<const Header*>(m_data + (m_read & m_mask));
 	}
+	[[nodiscard]] const Header* PeekAt(uint64_t byte_offset) noexcept {
+		const uint64_t pos = m_read + byte_offset;
+		if (pos >= m_published_cache) {
+			m_published_cache = m_published.load(std::memory_order_acquire);
+			if (pos >= m_published_cache) {
+				return nullptr;
+			}
+		}
+		return reinterpret_cast<const Header*>(m_data + (pos & m_mask));
+	}
 	void Advance(uint32_t bytes) noexcept { m_read += bytes; }
 	// Publishes the consumed position and wakes a producer waiting for it.
 	void                   Release(WaitStats& stats) noexcept;
@@ -795,6 +805,15 @@ public:
 	                        uint32_t dynamic_count, const uint32_t* dynamic_offsets);
 	void pushDescriptorSetKHR(vk::PipelineBindPoint point, vk::PipelineLayout layout, uint32_t set,
 	                          uint32_t count, const vk::WriteDescriptorSet* writes);
+	struct PushDescriptorSlots {
+		DescriptorWriteRecord* records = nullptr;
+		DescriptorInfo*        infos   = nullptr;
+	};
+	[[nodiscard]] bool VerifyEnabled() const noexcept { return m_options.verify; }
+	[[nodiscard]] PushDescriptorSlots openPushDescriptorSet(vk::PipelineBindPoint point,
+	                                                        vk::PipelineLayout layout, uint32_t set,
+	                                                        uint32_t write_count, uint32_t info_count);
+	void                              closePushDescriptorSet();
 	// Every write's dstSet must be `set`.
 	void updateDescriptorSets(vk::DescriptorSet set, uint32_t count,
 	                          const vk::WriteDescriptorSet* writes);

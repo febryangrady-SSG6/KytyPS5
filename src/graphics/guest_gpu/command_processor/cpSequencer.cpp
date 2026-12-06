@@ -182,7 +182,10 @@ bool Sequencer::WaitSlow(const ReadyRef& ready, uint64_t wake_at, uint64_t rewak
 		if (Stopping()) {
 			return false;
 		}
-		if ((spins & 63u) != 63u || NowNs() - start < spin_ns) {
+		if ((spins & 127u) != 127u || NowNs() - start < spin_ns) {
+			Relax();
+			Relax();
+			Relax();
 			Relax();
 			continue;
 		}

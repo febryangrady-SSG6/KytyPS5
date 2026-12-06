@@ -2295,15 +2295,17 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 		if (!UploadDedupTableEnabled()) {
 			auto& last = m_upload_site_last[site % m_upload_site_last.size()];
 			if (last.allocation.buffer != nullptr && last.tick == tick &&
-			    std::ranges::equal(data, last.words)) {
+			    data.size() == last.words.size() &&
+			    std::memcmp(data.data(), last.words.data(), data.size_bytes()) == 0) {
 				Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadLastHits);
 				Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadReuseHits);
 				Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadBytesAvoided,
 				                          data.size_bytes());
-				return last.allocation;
+				return reused(last.allocation);
 			}
 			const auto allocation = NativeUpload(m_context, data);
-			last.words.assign(data.begin(), data.end());
+			last.words.resize(data.size());
+			std::memcpy(last.words.data(), data.data(), data.size_bytes());
 			last.allocation = allocation;
 			// The upload may have submitted (ring wrap): the allocation belongs to the tick after it.
 			last.tick = m_context.GetCommandScheduler().CurrentTick();
@@ -2313,7 +2315,8 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 		auto&      last_slot = m_upload_last_slot[site % m_upload_last_slot.size()];
 		if (const auto& last = m_upload_dedup[last_slot];
 		    last.allocation.buffer != nullptr && last.tick == tick &&
-		    std::ranges::equal(data, last.words)) {
+		    data.size() == last.words.size() &&
+		    std::memcmp(data.data(), last.words.data(), data.size_bytes()) == 0) {
 			Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadLastHits);
 			Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadReuseHits);
 			Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadBytesAvoided,
@@ -2325,14 +2328,16 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 		auto&      entry = m_upload_dedup[slot];
 		last_slot        = slot;
 		if (entry.allocation.buffer != nullptr && entry.tick == tick && entry.hash == hash &&
-		    std::ranges::equal(data, entry.words)) {
+		    data.size() == entry.words.size() &&
+		    std::memcmp(data.data(), entry.words.data(), data.size_bytes()) == 0) {
 			Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadReuseHits);
 			Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadBytesAvoided,
 			                          data.size_bytes());
 			return reused(entry.allocation);
 		}
 		const auto allocation = NativeUpload(m_context, data);
-		entry.words.assign(data.begin(), data.end());
+		entry.words.resize(data.size());
+		std::memcpy(entry.words.data(), data.data(), data.size_bytes());
 		entry.allocation = allocation;
 		entry.hash       = hash;
 		// The upload may have submitted (ring wrap): the allocation belongs to the tick after it.
@@ -2389,6 +2394,33 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 }
 
 void RenderExecutor::ResetBindings() {
+	if (m_bound_fast_run) {
+		m_bound_fast_run = false;
+		auto& images     = m_context.GetTextureCache().m_slot_images;
+		ImgSide::Count(ImgSide::C::ResetImages, m_run.images.size());
+		if (m_bound_fast_epoch == images.MutationEpoch()) [[likely]] {
+			for (const auto& mark: m_run.images) {
+				if (auto* image = mark.ptr; image != nullptr) [[likely]] {
+					if (image->binding.is_target) {
+						NoteBindlessStateChange(*image);
+					}
+					image->binding = {};
+				}
+			}
+		} else {
+			for (const auto& mark: m_run.images) {
+				if (auto* image = images.try_get(mark.id); image != nullptr) {
+					if (image->binding.is_target) {
+						NoteBindlessStateChange(*image);
+					}
+					image->binding = {};
+				}
+			}
+		}
+		if (m_bound_images.empty()) [[likely]] {
+			return;
+		}
+	}
 	ImgSide::Count(ImgSide::C::ResetImages, m_bound_images.size());
 	for (const auto id: m_bound_images) {
 		if (auto* image = m_context.GetTextureCache().m_slot_images.try_get(id); image != nullptr) {
@@ -2814,7 +2846,7 @@ void LogBindlessHeapStats(BindlessTable& table, uint64_t frame) {
 		const char* value = std::getenv("KYTY_BINDLESS_HEAP_STATS");
 		if (value == nullptr) return uint64_t {0};
 		const auto n = std::strtoull(value, nullptr, 10);
-		return n > 1 ? n : uint64_t {300};
+		return n > 1 ? static_cast<uint64_t>(n) : uint64_t {300};
 	}();
 	const bool enabled = interval != 0;
 	static uint64_t   next    = 0;
@@ -5090,8 +5122,12 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 		uint32_t index;
 		uint64_t address, size;
 	};
+	const bool            peek_enabled = GetBufferPeekConfig().hash == program.shader_hash;
 	std::vector<PeekItem> peek; // KYTY_BUFFER_PEEK
 	const auto            flush_peek = [&] {
+		if (!peek_enabled) [[likely]] {
+			return;
+		}
 		const auto& config = GetBufferPeekConfig();
 		bool        hit    = config.end == 0;
 		for (const auto& p: peek) {
@@ -5107,13 +5143,14 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 		const decltype(flush_peek)& f;
 		~FlushPeekAtExit() { f(); }
 	} flush_peek_at_exit {flush_peek};
+	const bool     range_fixes = BufferRangeFixesEnabled();
+	const uint32_t oob_seen    = g_buffer_out_of_bounds_seen.load(std::memory_order_relaxed);
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		uint64_t address = 0;
 		uint64_t size    = 0;
 		if (use_plan) {
 			const auto& range = plan->ranges[i];
-			if ((g_buffer_out_of_bounds_seen.load(std::memory_order_relaxed) &
-			     (1u << range.out_of_bounds_mode)) == 0u) {
+			if ((oob_seen & (1u << range.out_of_bounds_mode)) == 0u) [[unlikely]] {
 				const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
 				NoteBufferOutOfBoundsMode(descriptor, descriptor.Base48());
 			}
@@ -5127,7 +5164,6 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			if (!use_plan) {
 				NoteBufferOutOfBoundsMode(descriptor, serial_address);
 			}
-			const bool range_fixes = BufferRangeFixesEnabled();
 			if (range_fixes && requested_size != 0 && descriptor.Stride() == 0 &&
 			    descriptor.OutOfBounds() == 2 && !program.info.buffers[i].scalar &&
 			    program.info.buffers[i].max_byte_extent > requested_size) {
@@ -5176,7 +5212,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			prepared.buffer_sources.push_back({});
 			continue;
 		}
-		if (GetBufferPeekConfig().hash == program.shader_hash) {
+		if (peek_enabled) [[unlikely]] {
 			peek.push_back({i, address, size});
 		}
 		if (size > unbounded_read_limit &&
@@ -5504,8 +5540,6 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	prepared.buffers.clear();
 	prepared.buffers.reserve(program.info.buffers.size());
 	EXIT_IF(prepared.shader_data.size() != layout.ShaderDataDwords());
-	// A plan's shader data (PrepareBindings) holds zero offsets and the fields until the offsets
-	// are packed below; a later rebind of these bindings starts from the reset again.
 	const bool plan_shader_data = prepared.plan_shader_data;
 	prepared.plan_shader_data   = false;
 	if (!plan_shader_data) {
@@ -5517,11 +5551,6 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
-	// KYTY_REBIND_LEAN (live, default 0): the per-call parts of this loop hoisted out of the bindings:
-	// the write-range scratch and the keep state (thread-locals) only when used, the uniform-view
-	// test as a bit mask built once instead of a binary search per binding, and the object-name
-	// gate checked once (no name is set unless the debug dump, RenderDoc or the address-binding
-	// report wants one). Results are the same.
 	const bool lean = g_rebind_lean.On();
 	WriteRangeScratch* write_scratch = lean ? nullptr : &ThreadWriteRangeScratch();
 	bool  write_ranges_evaluated = false;
@@ -5541,8 +5570,42 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	}
 	prefetch_scope.Stop();
 	CommitStats::StepMark(CommitStats::Step::RbHead);
-	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
-	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
+	struct LayoutCacheEntry {
+		const ShaderRecompiler::IR::BindingLayout*     layout            = nullptr;
+		uint64_t                                       shader_hash       = 0;
+		const ShaderRecompiler::IR::DescriptorBinding* uniform_binding   = nullptr;
+		uint64_t                                       uniform_mask      = 0;
+		bool                                           uniform_wide      = false;
+		bool                                           has_flattened_srt = false;
+		bool                                           has_shader_data   = false;
+	};
+	static std::array<LayoutCacheEntry, 64> s_layout_cache {};
+	const auto layout_idx = (reinterpret_cast<uintptr_t>(&layout) >> 6) & 63u;
+	auto&      lcache     = s_layout_cache[layout_idx];
+	if (lcache.layout != &layout || lcache.shader_hash != program.shader_hash) [[unlikely]] {
+		lcache.layout          = &layout;
+		lcache.shader_hash     = program.shader_hash;
+		lcache.uniform_binding = ShaderRecompiler::IR::FindBinding(
+		    layout, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
+		lcache.uniform_mask = 0;
+		lcache.uniform_wide = false;
+		if (lcache.uniform_binding != nullptr) {
+			for (const auto index: lcache.uniform_binding->resources) {
+				if (index < 64u) {
+					lcache.uniform_mask |= uint64_t {1} << index;
+				} else {
+					lcache.uniform_wide = true;
+				}
+			}
+		}
+		lcache.has_flattened_srt =
+		    ShaderRecompiler::IR::FindBinding(
+		        layout, ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt) != nullptr;
+		lcache.has_shader_data =
+		    ShaderRecompiler::IR::FindBinding(
+		        layout, ShaderRecompiler::IR::DescriptorBindingKind::ShaderData) != nullptr;
+	}
+	const auto* uniform_binding = lcache.uniform_binding;
 	// KYTY_KEEP_BINDINGS (above): which read bindings may keep the previous identical one.
 	const int  keep_mode  = static_cast<int>(g_keep_bindings.Get());
 	const bool keep_probe = BindingSame::Enabled(); // diagnostics: how often a keep would apply
@@ -5557,17 +5620,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	auto& keep_state = !lean || keep_stage ? KeepBindings::Get() : unused_keep_state;
 	auto& keep_slots = keep_state.stages[program.stage == ShaderType::Pixel ? 1 : 0];
 	auto& cache      = m_context.GetBufferCache();
-	uint64_t uniform_mask = 0;
-	bool     uniform_wide = false; // an index past the mask: binary search as before
-	if (lean && uniform_binding != nullptr) {
-		for (const auto index: uniform_binding->resources) {
-			if (index < 64u) {
-				uniform_mask |= uint64_t {1} << index;
-			} else {
-				uniform_wide = true;
-			}
-		}
-	}
+	const uint64_t uniform_mask = lcache.uniform_mask;
+	const bool     uniform_wide = lcache.uniform_wide;
+	const bool binding_same_enabled = BindingSame::Enabled();
+	const bool binding_same_stage   = binding_same_enabled &&
+	                                  (program.stage == ShaderType::Vertex || program.stage == ShaderType::Pixel);
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		uint32_t   buffer_offset = 0;
 		const auto ranges_start  = program.info.buffers[i].written ? BufferLookupStats::Now() : 0;
@@ -5588,8 +5645,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		                               : std::ranges::binary_search(uniform_binding->resources, i));
 		const auto& source      = prepared.buffer_sources[i];
 		const auto& res         = program.info.buffers[i];
-		const bool  same_stats  = BindingSame::Enabled() && i < BindingSame::kSlots &&
-		                          (program.stage == ShaderType::Vertex || program.stage == ShaderType::Pixel);
+		const bool  same_stats  = binding_same_stage && i < BindingSame::kSlots;
 		const auto  same_start  = same_stats ? CommitStats::Now() : 0;
 		const bool  keep_slot   = keep_stage && i < KeepBindings::kSlots && !res.written && !res.formatted &&
 		                          !(res.read && keep_sync_reads) && source.address != 0 && source.size != 0;
@@ -5669,8 +5725,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// Upload sites: stage type and table kind (the dedup checks the site's last entry first).
 	const auto site = static_cast<uint32_t>(program.stage) * 2u;
 	prepared.fresh_upload = false;
-	if (ShaderRecompiler::IR::FindBinding(
-	        layout, ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt) != nullptr) {
+	if (lcache.has_flattened_srt) {
 		bool                      fresh = false;
 		std::span<const uint32_t> flat  = snapshot.flattened_srt;
 		if (!prepared.bindless_patches.empty()) [[unlikely]] {
@@ -5720,8 +5775,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		}
 		prepared.fresh_upload |= fresh;
 	}
-	if (ShaderRecompiler::IR::FindBinding(
-	        program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::ShaderData) != nullptr) {
+	if (lcache.has_shader_data) {
 		bool fresh                  = false;
 		prepared.shader_data_buffer = UploadShaderData(prepared.shader_data, site + 1u, &fresh);
 		prepared.fresh_upload |= fresh;
@@ -6532,8 +6586,9 @@ namespace DrawEncode {
 void BuildDescriptors(std::span<PreparedBindings* const> stages, vk::PipelineBindPoint point,
                       bool partial, const DescriptorEnv& env, DescriptorScratch& scratch,
                       BuiltDescriptors& built) {
-	size_t         descriptor_count = 0;
-	size_t         write_count      = 0;
+	size_t         buffer_desc_count = 0;
+	size_t         image_desc_count  = 0;
+	size_t         write_count       = 0;
 	constexpr auto GraphicsStages =
 	    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eMeshEXT |
 	    vk::ShaderStageFlagBits::eTessellationControl |
@@ -6551,7 +6606,16 @@ void BuildDescriptors(std::span<PreparedBindings* const> stages, vk::PipelineBin
 		built.fresh |= prepared->fresh_upload;
 		write_count += program.bindings.descriptors.size();
 		for (const auto& binding: program.bindings.descriptors) {
-			descriptor_count += NativeDescriptorCount(binding);
+			const bool is_img = binding.kind == BindingKind::Samplers ||
+			                    ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+			                        ShaderRecompiler::IR::ImageResourceClass::None;
+			if (is_img) {
+				if (!partial) {
+					image_desc_count += NativeDescriptorCount(binding);
+				}
+			} else {
+				buffer_desc_count += NativeDescriptorCount(binding);
+			}
 		}
 		const auto shader_stage = NativeShaderStage(program.stage);
 		built.push_stages |= shader_stage;
@@ -6563,15 +6627,19 @@ void BuildDescriptors(std::span<PreparedBindings* const> stages, vk::PipelineBin
 	scratch.buffers.clear();
 	scratch.images.clear();
 	scratch.writes.clear();
-	scratch.buffers.reserve(descriptor_count);
-	scratch.images.reserve(descriptor_count);
+	scratch.buffers.reserve(buffer_desc_count);
+	if (!partial && image_desc_count != 0) {
+		scratch.images.reserve(image_desc_count);
+	}
 	scratch.writes.reserve(write_count);
 
 	for (auto* prepared: stages) {
 		const auto& program     = *prepared->runtime->program;
 		auto&       descriptors = *prepared;
 		const CommitStats::SubScope build_scope(CommitStats::Sub::DescBuild);
-		scratch.occurrences.assign(descriptors.images.size(), 0);
+		if (!partial && !descriptors.images.empty()) {
+			scratch.occurrences.assign(descriptors.images.size(), 0);
+		}
 		for (const auto& binding: program.bindings.descriptors) {
 			if (partial && (binding.kind == BindingKind::Samplers ||
 			                ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
@@ -6588,13 +6656,13 @@ void BuildDescriptors(std::span<PreparedBindings* const> stages, vk::PipelineBin
 			    ShaderRecompiler::IR::ImageResourceClass::None) {
 				for (const auto resource: binding.resources) {
 					scratch.images.push_back(
-					    MakeImageInfo(descriptors.images.at(resource), scratch.occurrences.at(resource)++));
+					    MakeImageInfo(descriptors.images[resource], scratch.occurrences[resource]++));
 				}
 			} else {
 				switch (binding.kind) {
 					case BindingKind::Buffers:
 						for (const auto resource: binding.resources) {
-							const auto& view = descriptors.buffers.at(resource);
+							const auto& view = descriptors.buffers[resource];
 							EXIT_IF(view.buffer == nullptr);
 							scratch.buffers.push_back(view);
 						}
@@ -6603,7 +6671,7 @@ void BuildDescriptors(std::span<PreparedBindings* const> stages, vk::PipelineBin
 						// KYTY_UNIFORM_BUFFERS: the storage view, its range cut to the uniform
 						// array the shader declares (constant reads stay inside it).
 						for (const auto resource: binding.resources) {
-							auto view = descriptors.buffers.at(resource);
+							auto view = descriptors.buffers[resource];
 							EXIT_IF(view.buffer == nullptr);
 							view.range = std::min(view.range, env.uniform_range);
 							scratch.buffers.push_back(view);
@@ -6651,7 +6719,7 @@ void BuildDescriptors(std::span<PreparedBindings* const> stages, vk::PipelineBin
 					}
 					case BindingKind::Samplers:
 						for (const auto resource: binding.resources) {
-							const auto sampler = descriptors.samplers.at(resource);
+							const auto sampler = descriptors.samplers[resource];
 							EXIT_IF(sampler == nullptr);
 							scratch.images.emplace_back(sampler, nullptr, vk::ImageLayout::eUndefined);
 						}
@@ -6677,8 +6745,8 @@ void BuildDescriptors(std::span<PreparedBindings* const> stages, vk::PipelineBin
 		const auto shader_data_dwords = program.bindings.ShaderDataDwords();
 		EXIT_IF(prepared->shader_data.size() != shader_data_dwords);
 		if (program.bindings.UsesPushData()) {
-			std::ranges::copy(prepared->shader_data,
-			                  built.push_data.dwords.begin() + program.bindings.push_data_start_dword);
+			std::memcpy(built.push_data.dwords.data() + program.bindings.push_data_start_dword,
+			            prepared->shader_data.data(), shader_data_dwords * sizeof(uint32_t));
 			built.has_push_data = true;
 		}
 		CommitStats::StepMark(CommitStats::Step::CbBuild);
@@ -6696,24 +6764,24 @@ DrawEncode::DescriptorEnv RenderExecutor::MakeDescriptorEnv(std::span<PreparedBi
 	    ShaderRecompiler::IR::UniformBufferBytes,
 	    m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxUniformBufferRange);
 	env.srt_uniform = ShaderRecompiler::Spirv::SrtUniformEnabled();
+	auto& cache = m_context.GetBufferCache();
+	if (const auto* bda = cache.GetBdaPageTableBuffer(); bda != nullptr) {
+		env.bda_page_table = vk::DescriptorBufferInfo(bda->Handle(), 0, bda->Size());
+	}
+	if (const auto* fault = cache.GetFaultBuffer(); fault != nullptr) {
+		env.fault_buffer = vk::DescriptorBufferInfo(fault->Handle(), 0, fault->Size());
+	}
 	for (const auto* prepared: stages) {
-		for (const auto& binding: prepared->runtime->program->bindings.descriptors) {
-			if (binding.kind == BindingKind::BdaPagetable && env.bda_page_table.buffer == nullptr) {
-				const auto* buffer = m_context.GetBufferCache().GetBdaPageTableBuffer();
-				env.bda_page_table = vk::DescriptorBufferInfo(buffer->Handle(), 0, buffer->Size());
-			} else if (binding.kind == BindingKind::FaultBuffer && env.fault_buffer.buffer == nullptr) {
-				const auto* buffer = m_context.GetBufferCache().GetFaultBuffer();
-				env.fault_buffer   = vk::DescriptorBufferInfo(buffer->Handle(), 0, buffer->Size());
-			} else if (binding.kind == BindingKind::MipStats) {
-				auto& lod_stats = m_context.GetLodStats();
-				if (prepared->mip_stats_canary && env.mip_canary.buffer == nullptr) {
-					auto& counters  = lod_stats.CanaryBuffer();
-					env.mip_canary = vk::DescriptorBufferInfo(counters.Handle(), 0, counters.Size());
-				} else if (!prepared->mip_stats_canary && env.mip_counters.buffer == nullptr) {
-					auto& counters    = lod_stats.CounterBuffer();
-					env.mip_counters = vk::DescriptorBufferInfo(counters.Handle(), 0, counters.Size());
-				}
-			}
+		if (!prepared->mip_stats_active && !prepared->mip_stats_canary) [[likely]] {
+			continue;
+		}
+		auto& lod_stats = m_context.GetLodStats();
+		if (prepared->mip_stats_canary && env.mip_canary.buffer == nullptr) {
+			auto& counters = lod_stats.CanaryBuffer();
+			env.mip_canary = vk::DescriptorBufferInfo(counters.Handle(), 0, counters.Size());
+		} else if (!prepared->mip_stats_canary && env.mip_counters.buffer == nullptr) {
+			auto& counters   = lod_stats.CounterBuffer();
+			env.mip_counters = vk::DescriptorBufferInfo(counters.Handle(), 0, counters.Size());
 		}
 	}
 	return env;
@@ -6727,6 +6795,152 @@ void RenderExecutor::EncodeCommit(Sink& sink, DrawEncode::Shadow& shadow, Comman
                                   std::span<PreparedBindings* const> stages, bool partial,
                                   DrawEncode::DescriptorScratch& scratch, DrawEncode::BuiltDescriptors& built) {
 	const auto flags = CommandBuffer::EncodeFlags();
+	// Direct-to-ring fast path for all push-descriptor commits (partial + full graphics & compute):
+	// bypasses BuildDescriptors (scratch.writes/buffers/images) and PutDescriptorWrites double-copy.
+	if (pipeline.uses_push_descriptors &&
+	    (partial || DrawRun::GetMode() != DrawRun::Mode::Verify) &&
+	    !DescriptorOffsetAuditEnabled() && !Profiler::AggregateEnabled() && !CommitStats::Enabled()) {
+		if (auto* encoder = buffer.StreamEncoder(); encoder != nullptr && !encoder->VerifyEnabled()) {
+			using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
+			built.push_data     = {};
+			built.has_push_data = false;
+			built.push_stages   = point == vk::PipelineBindPoint::eGraphics
+			                          ? vk::ShaderStageFlagBits::eFragment
+			                          : vk::ShaderStageFlags {};
+			built.mesh_stage    = false;
+			uint32_t write_count = 0;
+			uint32_t info_count  = 0;
+			bool     needs_env   = false;
+			for (const auto* prepared: stages) {
+				const auto& program = *prepared->runtime->program;
+				built.mesh_stage |= program.stage == ShaderType::Mesh;
+				built.push_stages |= NativeShaderStage(program.stage);
+				for (const auto& binding: program.bindings.descriptors) {
+					const bool is_img = binding.kind == BindingKind::Samplers ||
+					                    ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+					                        ShaderRecompiler::IR::ImageResourceClass::None;
+					if (partial && is_img) {
+						continue;
+					}
+					if (!is_img && (binding.kind == BindingKind::BdaPagetable ||
+					                binding.kind == BindingKind::FaultBuffer ||
+					                binding.kind == BindingKind::MipStats)) {
+						needs_env = true;
+					}
+					write_count++;
+					info_count += NativeDescriptorCount(binding);
+				}
+				if (program.bindings.UsesPushData()) {
+					const auto shader_data_dwords = program.bindings.ShaderDataDwords();
+					std::memcpy(built.push_data.dwords.data() + program.bindings.push_data_start_dword,
+					            prepared->shader_data.data(), shader_data_dwords * sizeof(uint32_t));
+					built.has_push_data = true;
+				}
+			}
+			DrawEncode::EmitPushConstants(sink, shadow, flags, pipeline.pipeline_layout, built);
+			if (write_count != 0) {
+				const auto uniform_range = std::min<vk::DeviceSize>(
+				    ShaderRecompiler::IR::UniformBufferBytes,
+				    m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxUniformBufferRange);
+				const bool srt_uniform = ShaderRecompiler::Spirv::SrtUniformEnabled();
+				DrawEncode::DescriptorEnv env {};
+				if (needs_env) [[unlikely]] {
+					env = MakeDescriptorEnv(stages);
+				}
+				auto slots = encoder->openPushDescriptorSet(point, pipeline.pipeline_layout, 0,
+				                                            write_count, info_count);
+				uint32_t w_idx = 0;
+				uint32_t i_idx = 0;
+				const auto put_buf = [&](const vk::DescriptorBufferInfo& info) {
+					std::memcpy(slots.infos + i_idx++, &info, sizeof(vk::DescriptorBufferInfo));
+				};
+				const auto put_img = [&](const vk::DescriptorImageInfo& info) {
+					std::memcpy(slots.infos + i_idx++, &info, sizeof(vk::DescriptorImageInfo));
+				};
+				for (const auto* prepared: stages) {
+					const auto& program = *prepared->runtime->program;
+					if (!partial && !prepared->images.empty()) {
+						scratch.occurrences.assign(prepared->images.size(), 0);
+					}
+					for (const auto& binding: program.bindings.descriptors) {
+						const bool is_image_res =
+						    ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+						    ShaderRecompiler::IR::ImageResourceClass::None;
+						const bool is_img = binding.kind == BindingKind::Samplers || is_image_res;
+						if (partial && is_img) {
+							continue;
+						}
+						CommandStream::DescriptorWriteRecord rec;
+						rec.binding  = ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind);
+						rec.element  = 0;
+						rec.count    = NativeDescriptorCount(binding);
+						rec.type     = NativeDescriptorType(binding.kind);
+						rec.is_image = is_img ? 1u : 0u;
+						std::memcpy(slots.records + w_idx++, &rec, sizeof(rec));
+						if (is_image_res) {
+							for (const auto resource: binding.resources) {
+								put_img(MakeImageInfo(prepared->images[resource],
+								                      scratch.occurrences[resource]++));
+							}
+						} else if (binding.kind == BindingKind::Samplers) {
+							for (const auto resource: binding.resources) {
+								const vk::DescriptorImageInfo info(prepared->samplers[resource], nullptr,
+								                                   vk::ImageLayout::eUndefined);
+								put_img(info);
+							}
+						} else {
+							switch (binding.kind) {
+								case BindingKind::Buffers:
+									for (const auto resource: binding.resources) {
+										put_buf(prepared->buffers[resource]);
+									}
+									break;
+								case BindingKind::UniformBuffers:
+									for (const auto resource: binding.resources) {
+										auto view  = prepared->buffers[resource];
+										view.range = std::min(view.range, uniform_range);
+										put_buf(view);
+									}
+									break;
+								case BindingKind::FlattenedSrt:
+								case BindingKind::ShaderData: {
+									const auto* view = binding.kind == BindingKind::FlattenedSrt
+									                       ? &prepared->flattened_srt
+									                       : &prepared->shader_data_buffer;
+									if (srt_uniform) {
+										auto uniform  = *view;
+										uniform.range = std::min<vk::DeviceSize>(uniform.range, uniform_range);
+										put_buf(uniform);
+									} else {
+										put_buf(*view);
+									}
+									break;
+								}
+								case BindingKind::BdaPagetable: put_buf(env.bda_page_table); break;
+								case BindingKind::FaultBuffer: put_buf(env.fault_buffer); break;
+								case BindingKind::MipStats:
+									put_buf(prepared->mip_stats_canary ? env.mip_canary : env.mip_counters);
+									break;
+								case BindingKind::SharedMemory: put_buf(prepared->shared_memory); break;
+								case BindingKind::Gds: put_buf(prepared->gds); break;
+								default: break;
+							}
+						}
+					}
+				}
+				encoder->closePushDescriptorSet();
+				const auto idx = DrawEncode::Shadow::Index(point);
+				shadow.descriptor_epochs[idx]++;
+				shadow.descriptor_states[idx].layout    = nullptr;
+				shadow.descriptor_states[idx].bound_set = nullptr;
+			}
+			if (pipeline.uses_bindless) [[unlikely]] {
+				DrawEncode::EmitBindlessSet(sink, point, pipeline.pipeline_layout,
+				                            m_context.GetBindlessTable().Set());
+			}
+			return;
+		}
+	}
 	const auto env   = MakeDescriptorEnv(stages);
 	CommitStats::StepMark(CommitStats::Step::CbHead);
 	DrawEncode::BuildDescriptors(stages, point, partial, env, scratch, built);

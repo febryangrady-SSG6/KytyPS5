@@ -314,6 +314,8 @@ static callback_func_t g_test_before_backing_map = nullptr;
 static callback_func_t g_test_backing_read       = nullptr;
 #endif
 
+static std::vector<std::pair<uint64_t, uint64_t>> g_host_placeholders;
+
 #include "memoryAddressSpace.inc"
 
 enum class VirtualRangeType {
@@ -1602,16 +1604,17 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 		return uint64_t {0};
 	};
 
+	const uint64_t user_end = !g_host_placeholders.empty() ? (HOST_USER_MAX + 1u) : HOST_USER_ALLOC_END;
 	if (search_addr != 0) {
 		// A hint inside the AMM window is not honoured: that window belongs to AMM map commands.
-		if (search_addr < HOST_USER_ALLOC_END) {
-			return find_in(search_addr, HOST_USER_ALLOC_END);
+		if (search_addr < user_end) {
+			return find_in(search_addr, user_end);
 		}
 		search_addr = 0;
 	}
 	auto addr = find_in(GUEST_DEFAULT_MAP_BASE, HOST_SYSTEM_MANAGED_MAX + 1u);
 	if (addr == 0) {
-		addr = find_in(HOST_USER_MIN, HOST_USER_ALLOC_END);
+		addr = find_in(HOST_USER_MIN, user_end);
 	}
 	return addr;
 }
@@ -2292,17 +2295,53 @@ static bool TryReadForDrawPrep(Graphics::DrawPrep::Recorder& recorder, uint64_t 
 		return true;
 	}
 	const bool direct = !recorder.exact && g_guest_address_space != nullptr && Graphics::DrawPrep::DirectReadsMode() != 0;
-	if (direct && (vaddr >> 12u) == recorder.direct_page && size <= 64u &&
-	    (vaddr & PageMask) + size <= 4096u && !recorder.reads->Failed()) {
-		std::memcpy(data, recorder.direct_host + (vaddr & PageMask), static_cast<size_t>(size));
-		std::atomic_thread_fence(std::memory_order_acquire);
-		if (GuestAddressSpace::BackingMappingTag(vaddr) == recorder.direct_generation) {
-			if (Graphics::DrawPrep::DirectReadsMode() >= 2) [[unlikely]] {
-				VerifyDirectRead(vaddr, data, size);
+	if (direct && size <= 1024u && (vaddr & PageMask) + size <= 4096u && !recorder.reads->Failed()) [[likely]] {
+		const uint64_t page_num = vaddr >> 12u;
+		if (recorder.code_epoch != 0) [[likely]] {
+			struct DirectPageTlbEntry {
+				uint64_t       page       = UINT64_MAX;
+				const uint8_t* host       = nullptr;
+				uint64_t       generation = 0;
+				uint64_t       pub_epoch  = 0;
+			};
+			static thread_local std::array<DirectPageTlbEntry, 64> t_direct_tlb;
+			auto& slot = t_direct_tlb[(page_num ^ (page_num >> 6u)) & 63u];
+			if (slot.page == page_num && slot.pub_epoch == recorder.code_epoch) [[likely]] {
+				std::memcpy(data, slot.host + (vaddr & PageMask), static_cast<size_t>(size));
+				std::atomic_thread_fence(std::memory_order_acquire);
+				if (GuestAddressSpace::BackingMappingTag(vaddr) == slot.generation) [[likely]] {
+					if (Graphics::DrawPrep::DirectReadsMode() >= 2) [[unlikely]] {
+						VerifyDirectRead(vaddr, data, size);
+					}
+					return recorder.reads->Record(vaddr, data, size);
+				}
+				slot.page = UINT64_MAX;
+			}
+			if (!ReadForDrawPrep(recorder, vaddr, data, size, caller)) {
+				return false;
+			}
+			const auto  page       = vaddr & ~PageMask;
+			uint64_t    generation = 0;
+			const auto* host       = g_guest_address_space->BackingAliasCached(page, 4096u, generation);
+			if (host != nullptr && DrawPrepHintClean(page, 4096u)) {
+				slot.page       = page_num;
+				slot.host       = host;
+				slot.generation = generation;
+				slot.pub_epoch  = recorder.code_epoch;
 			}
 			return recorder.reads->Record(vaddr, data, size);
 		}
-		recorder.direct_page = UINT64_MAX; // the backing map changed: find the page again
+		if (page_num == recorder.direct_page) {
+			std::memcpy(data, recorder.direct_host + (vaddr & PageMask), static_cast<size_t>(size));
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (GuestAddressSpace::BackingMappingTag(vaddr) == recorder.direct_generation) {
+				if (Graphics::DrawPrep::DirectReadsMode() >= 2) [[unlikely]] {
+					VerifyDirectRead(vaddr, data, size);
+				}
+				return recorder.reads->Record(vaddr, data, size);
+			}
+			recorder.direct_page = UINT64_MAX; // the backing map changed: find the page again
+		}
 	}
 	if (!ReadForDrawPrep(recorder, vaddr, data, size, caller)) {
 		return false;
@@ -2594,7 +2633,38 @@ std::string DescribeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
 }
 
 uint64_t ClampRangeSizeQuiet(uint64_t vaddr, uint64_t size) {
-	return g_virtual_ranges != nullptr ? g_virtual_ranges->ClampRangeSize(vaddr, size) : 0;
+	if (g_virtual_ranges == nullptr || size == 0) {
+		return 0;
+	}
+	struct ClampCacheEntry {
+		uint64_t base = 0;
+		uint64_t end  = 0;
+	};
+	static constexpr size_t kClampEntries = 16;
+	struct ClampCache {
+		uint64_t                        gen  = UINT64_MAX;
+		uint32_t                        next = 0;
+		std::array<ClampCacheEntry, kClampEntries> entries {};
+	};
+	static thread_local ClampCache cache;
+	const uint64_t gen = g_virtual_ranges->ClampGeneration();
+	if (cache.gen != gen) [[unlikely]] {
+		cache.gen  = gen;
+		cache.next = 0;
+		cache.entries = {};
+	} else {
+		for (const auto& e: cache.entries) {
+			if (vaddr >= e.base && vaddr < e.end && size <= (e.end - vaddr)) {
+				return size;
+			}
+		}
+	}
+	const uint64_t clamped = g_virtual_ranges->ClampRangeSize(vaddr, size);
+	if (clamped != 0) {
+		cache.entries[cache.next & (kClampEntries - 1u)] = {vaddr, vaddr + clamped};
+		cache.next++;
+	}
+	return clamped;
 }
 
 bool CommittedSpans(uint64_t vaddr, uint64_t size, size_t max_spans,
@@ -2861,6 +2931,12 @@ static void InitializeMemorySizes() {
 	     g_flexible_memory_size / (1024ull * 1024ull),
 	     (g_guest_memory_size - g_flexible_memory_size) / (1024ull * 1024ull),
 	     UpstreamMemoryDefaults() ? " (KYTY_UPSTREAM_MEMORY_DEFAULTS)" : "");
+}
+
+void AdoptHostPlaceholders(uint64_t vaddr, uint64_t size) {
+	EXIT_IF(g_guest_address_space != nullptr);
+	EXIT_IF(size == 0);
+	g_host_placeholders.emplace_back(vaddr, size);
 }
 
 void Initialize() {

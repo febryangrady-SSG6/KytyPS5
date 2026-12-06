@@ -1360,13 +1360,53 @@ static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserS
 		     " user_sgpr_num=%u\n",
 		     shader_addr, user_sgpr_num);
 	}
-	ShaderVertexMetadata metadata;
-	std::string          metadata_error;
-	if (!ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, metadata, &metadata_error)) {
-		LOGF("ShaderGetVertexInputInfo(): invalid vertex metadata shader=0x%016" PRIx64 ": %s\n",
-		     shader_addr, metadata_error.c_str());
-		return false;
+	ShaderVertexMetadata  metadata_local;
+	const ShaderVertexMetadata* metadata_ptr = &metadata_local;
+	const auto* active_rec = DrawPrep::ActiveRecorder();
+	const uint64_t code_epoch = active_rec != nullptr ? active_rec->code_epoch : 0u;
+	if (code_epoch != 0u && data.user_data != nullptr) [[likely]] {
+		struct MetaCacheEntry {
+			uint64_t             epoch               = 0;
+			uint64_t             shader_addr         = 0;
+			const void*          user_data           = nullptr;
+			const void*          input_semantics     = nullptr;
+			uint32_t             num_input_semantics = 0;
+			ShaderVertexMetadata metadata {};
+		};
+		static thread_local std::array<MetaCacheEntry, 32> meta_cache {};
+		const size_t slot = (reinterpret_cast<uintptr_t>(data.user_data) >> 5u) & 31u;
+		auto&        entry = meta_cache[slot];
+		if (entry.epoch == code_epoch && entry.shader_addr == shader_addr &&
+		    entry.user_data == data.user_data &&
+		    entry.input_semantics == data.input_semantics &&
+		    entry.num_input_semantics == data.num_input_semantics) [[likely]] {
+			metadata_ptr = &entry.metadata;
+		} else {
+			std::string metadata_error;
+			if (!ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, entry.metadata,
+			                              &metadata_error)) {
+				entry.epoch = 0;
+				LOGF("ShaderGetVertexInputInfo(): invalid vertex metadata shader=0x%016" PRIx64 ": %s\n",
+				     shader_addr, metadata_error.c_str());
+				return false;
+			}
+			entry.epoch               = code_epoch;
+			entry.shader_addr         = shader_addr;
+			entry.user_data           = data.user_data;
+			entry.input_semantics     = data.input_semantics;
+			entry.num_input_semantics = data.num_input_semantics;
+			metadata_ptr              = &entry.metadata;
+		}
+	} else {
+		std::string metadata_error;
+		if (!ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, metadata_local,
+		                              &metadata_error)) {
+			LOGF("ShaderGetVertexInputInfo(): invalid vertex metadata shader=0x%016" PRIx64 ": %s\n",
+			     shader_addr, metadata_error.c_str());
+			return false;
+		}
 	}
+	const auto& metadata = *metadata_ptr;
 
 	if (metadata.vertex_attrib_reg >= 0) {
 		info.fetch_external   = false;

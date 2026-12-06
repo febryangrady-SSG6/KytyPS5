@@ -100,11 +100,15 @@ void MonitorThread() {
 #endif
 	for (;;) {
 		std::this_thread::sleep_for(std::chrono::seconds(1));
+#if defined(__EXCEPTIONS)
 		try {
 			(void)Check(ClockMs());
 		} catch (...) {
 			// Logging must never change emulation.
 		}
+#else
+		(void)Check(ClockMs());
+#endif
 	}
 }
 
@@ -113,10 +117,14 @@ void EnsureMonitor() {
 	std::call_once(once, [] {
 		S().period_ms = std::clamp<uint64_t>(EnvU64("KYTY_COMPILE_WATCH_PERIOD_S", 10), 2, 3600) * 1000;
 		if (g_no_monitor.load()) return;
+#if defined(__EXCEPTIONS)
 		try {
 			std::thread(MonitorThread).detach();
 		} catch (...) {
 		}
+#else
+		std::thread(MonitorThread).detach();
+#endif
 	});
 }
 

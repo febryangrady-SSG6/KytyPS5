@@ -23,6 +23,8 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/syncEpoch.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
@@ -2434,16 +2436,20 @@ static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
 		cache.PrepareReadRange(ranges->merged[i].base_address,
 		                       ranges->merged[i].acquired_end - ranges->merged[i].base_address);
 	}
-	const int keep_mode = KeepDrawBuffers::Mode();
+	const int  keep_mode    = KeepDrawBuffers::Mode();
+	const bool object_names = Config::GraphicsDebugDumpEnabled() || Config::RenderDocEnabled() ||
+	                          AddressBindingReportActive();
 	for (uint32_t i = 0; i < ranges->merged_count; i++) {
 		const auto& range           = ranges->merged[i];
 		const auto  size            = range.acquired_end - range.base_address;
 		const auto [handle, offset] = KeepDrawBuffers::Obtain(cache, keep_mode, KeepDrawBuffers::Get().vertex[i],
 		                                                      range.base_address, size);
 		acquired[i]                 = {handle, offset};
-		SetVulkanObjectNameF(
-		    buffer.GetContext().GetGraphics().device, handle->Handle(),
-		    "Kyty.VertexBufferRange[guest=0x{:016x} size=0x{:x}]", range.base_address, size);
+		if (object_names) [[unlikely]] {
+			SetVulkanObjectNameF(
+			    buffer.GetContext().GetGraphics().device, handle->Handle(),
+			    "Kyty.VertexBufferRange[guest=0x{:016x} size=0x{:x}]", range.base_address, size);
+		}
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
@@ -2466,10 +2472,12 @@ static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
 		prepared.buffers[i] = acquired[index].buffer->Handle();
 		prepared.offsets[i] = acquired[index].offset + vertex.addr - range.base_address;
 		prepared.sizes[i]   = std::min(size, range.acquired_end - vertex.addr);
-		SetVulkanObjectNameF(
-		    buffer.GetContext().GetGraphics().device, prepared.buffers[i],
-		    "Kyty.VertexBuffer[slot={} guest=0x{:016x} size=0x{:x} stride={} records={}]", i,
-		    vertex.addr, size, vertex.stride, vertex.num_records);
+		if (object_names) [[unlikely]] {
+			SetVulkanObjectNameF(
+			    buffer.GetContext().GetGraphics().device, prepared.buffers[i],
+			    "Kyty.VertexBuffer[slot={} guest=0x{:016x} size=0x{:x} stride={} records={}]", i,
+			    vertex.addr, size, vertex.stride, vertex.num_records);
+		}
 	}
 }
 
@@ -4126,6 +4134,7 @@ RenderExecutor::DrawRunImage RenderExecutor::MakeDrawRunImage(ImageId id, bool t
 	if (image == nullptr) {
 		return mark;
 	}
+	mark.ptr            = const_cast<Image*>(image);
 	mark.image          = image->backing.image;
 	mark.stage          = image->backing.state.pl_stage;
 	mark.access         = image->backing.state.access_mask;
@@ -4295,8 +4304,31 @@ bool RenderExecutor::DrawRunImagesUnchanged(bool compare_serials, bool attachmen
 	return unchanged;
 }
 
-void RenderExecutor::DrawRunMarkBindings(bool attachments_only) {
+void RenderExecutor::DrawRunMarkBindings(bool attachments_only, bool fast_kernel) {
 	auto& images = m_context.GetTextureCache().m_slot_images;
+	if (fast_kernel && !attachments_only && m_bound_images.empty() && !m_bound_fast_run &&
+	    m_run.images_epoch == images.MutationEpoch()) [[likely]] {
+		for (const auto& mark: m_run.images) {
+			auto* image = mark.ptr;
+			if (image == nullptr) [[unlikely]] {
+				continue;
+			}
+			if (mark.texture) {
+				if (image->info.data.Empty()) [[unlikely]] {
+					continue;
+				}
+				if (image->binding.is_bound) {
+					image->binding.force_general |= image->binding.shader_write;
+				}
+				image->binding.is_bound = true;
+			} else {
+				image->binding.is_target = true;
+			}
+		}
+		m_bound_fast_run   = true;
+		m_bound_fast_epoch = m_run.images_epoch;
+		return;
+	}
 	for (const auto& mark: m_run.images) {
 		if (attachments_only && mark.texture) {
 			continue; // KYTY_DRAW_RUN_TEXDELTA: the draw's own textures are bound by their resolution
@@ -5490,6 +5522,7 @@ void RenderExecutor::DrawRunRecordDraw(const CommandBuffer& buffer, const DrawRe
 		// KYTY_DRAW_RUN_IMAGE_EPOCH: the epoch before the marks, valid when every marked image also
 		// passes the check's flag tests now (what the marks do not record).
 		const auto epoch = ImageStateEpoch();
+		run.images_epoch = m_context.GetTextureCache().m_slot_images.MutationEpoch();
 		for (const auto* stage: stages) {
 			for (const auto& binding: stage->images) {
 				run.images.push_back(MakeDrawRunImage(binding.image_id, true));
@@ -6827,6 +6860,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		OcclusionCounter::DebugLog("e n=%u inst=%u vs=0x%" PRIx64 "\n", draw.index_count, draw.instance_count,
 		                           buffer.GetShaders().GetVs().es_regs.data_addr);
 	}
+	static const bool any_draw_diag = [] {
+		return std::getenv("KYTY_DRAW_SHADER_MAP") != nullptr ||
+		       std::getenv("KYTY_DRAW_TRACE_TARGET") != nullptr ||
+		       std::getenv("KYTY_DRAW_TRACE_DEPTH") != nullptr ||
+		       std::getenv("KYTY_DRAW_TRACE_PS") != nullptr ||
+		       std::getenv("KYTY_DRAW_TRACE_CB") != nullptr;
+	}();
+	if (any_draw_diag) [[unlikely]] {
 	// KYTY_DRAW_SHADER_MAP=1 (diagnostic): logs once per guest VS/PS address pair the program hashes
 	// (device-loss checkpoints name the guest addresses only).
 	static constexpr auto shader_map_init = [] {
@@ -7077,7 +7118,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			LOGF("%s\n", text.c_str());
 		}
 	}
-	if (WatchRange::Enabled() || WatchRange::CpFaultWritersEnabled()) {
+	} // if (any_draw_diag)
+	if (WatchRange::Enabled() || WatchRange::CpFaultWritersEnabled()) [[unlikely]] {
 		WatchRange::SetCurrentOp("draw", state.ps_active && state.ps_input_info.stage.program != nullptr
 		                                     ? state.ps_input_info.stage.program->shader_hash
 		                                     : 0);
@@ -7977,7 +8019,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	const auto  verify_from = verify_ring != nullptr ? verify_ring->WritePosition() : 0;
 	if (!mesh_active && inline_b) {
 		const CommitStats::SubScope vertex_scope(CommitStats::Sub::VertexCommit);
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		buffer.EncodeShadowUnsettled().BindVertexBuffers(
+		    vk_buffer, vertex_bindings.count, vertex_bindings.buffers.data(),
+		    vertex_bindings.offsets.data(), vertex_bindings.sizes.data());
 	}
 	CommitStats::StepMark(CommitStats::Step::VertexCommit);
 	if (state.ps_active && !draw.IsIndexed()) {
@@ -8010,7 +8054,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	CommitStats::StepMark(CommitStats::Step::CbTail);
 	CommitStats::Mark(CommitStats::Phase::CommitBindings);
-	if (!mesh_active && inline_b) CommitIndexBuffer(vk_buffer, index_binding);
+	if (!mesh_active && inline_b) {
+		buffer.EncodeShadowUnsettled().BindIndexBuffer(vk_buffer, index_binding.buffer,
+		                                               index_binding.offset, index_binding.type);
+	}
 	if (offload_b != nullptr && offload_b->verify) {
 		OffloadVerifyPart(offload_b, buffer, verify_ring, verify_from);
 	}
@@ -8902,9 +8949,13 @@ bool RenderExecutor::ContinuationKernelEntry(const DrawIndexArgs& args) const {
 	const uint32_t element_size = type == Prospero::IndexType::kIndex16   ? 2u
 	                              : type == Prospero::IndexType::kIndex32 ? 4u
 	                                                                       : 0u;
+	const bool elem_ok = element_size != 0 &&
+	                     (record.element_size == element_size ||
+	                      (record.element_size != 0 &&
+	                       DrawPrep::SpecSegmentsMode() == DrawPrep::Segment::Mode::Off));
 	return m_in_engine_commit && m_run_prev_valid && m_run_key != 0 && m_run_key == m_run.key &&
 	       record.pipeline != nullptr && record.key == m_run.key && record.serial == m_run.rendering_serial &&
-	       record.target_ops_quiet && element_size != 0 && record.element_size == element_size &&
+	       record.target_ops_quiet && elem_ok &&
 	       args.offset_source == DrawOffsetSource::DrawState && args.gpu_instance_address == 0 &&
 	       DrawRun::Enabled() && DrawRun::GetMode() == DrawRun::Mode::On && DrawRun::ContEligibleMode() == 1 &&
 	       !DrawRun::KeyDiagEnabled() && DrawRun::WritesEnabled() == m_run.record_writes_ok &&
@@ -9034,12 +9085,14 @@ bool RenderExecutor::ContinuationKernel(uint64_t submit_id, CommandBuffer& buffe
 	state.color_count         = m_run.color_count;
 	state.color_slots_written = m_run.color_slots;
 	m_run_active              = true;
-	DrawRunMarkBindings();
+	DrawRunMarkBindings(false, true);
 
 	DrawIndexBufferSource index_source {};
-	index_source.address            = reinterpret_cast<uint64_t>(args.index_addr);
-	index_source.guest_element_size = m_kernel_record.element_size;
-	index_source.type = m_kernel_record.element_size == 2 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+	index_source.address = reinterpret_cast<uint64_t>(args.index_addr);
+	const auto idx_type  = static_cast<Prospero::IndexType>(args.index_type_and_size);
+	const uint32_t elem_size = idx_type == Prospero::IndexType::kIndex16 ? 2u : 4u;
+	index_source.guest_element_size = elem_size;
+	index_source.type = elem_size == 2 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
 	index_source.size = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
 	DrawEmitInfo emit {};
 	// KYTY_SPEC_SEGMENTS (drawPrep/segment.h): the draw the preparing thread encoded, validated
@@ -9091,7 +9144,6 @@ bool RenderExecutor::ContinuationKernel(uint64_t submit_id, CommandBuffer& buffe
 	CommitStats::StepMark(CommitStats::Step::ResetBindings);
 	return true;
 }
-
 void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
 	KYTY_GPU_OP_SITE("draw.index");
